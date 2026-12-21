@@ -1,0 +1,42 @@
+[project]
+name = "harness-companion"
+version = "0.1.0"
+description = "A minimal, transparent coding-agent harness"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["pydantic>=2", "httpx", "rich"]
+
+[project.scripts]
+hc = "hc.cli:main"
+
+[dependency-groups]
+dev = ["pytest", "pytest-asyncio", "hypothesis", "ruff", "pyright"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hc"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "--strict-markers -m 'not ollama and not paid'"
+markers = [
+  "ollama: needs the local Ollama server",
+  "paid: calls the Anthropic API; needs explicit approval",
+]
+
+[tool.ruff]
+line-length = 100
+extend-exclude = ["examples"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pyright]
+include = ["src", "tests"]
+venvPath = "."
+venv = ".venv"

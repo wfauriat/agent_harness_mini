@@ -1,0 +1,67 @@
+{
+  "model": "qwen3:8b",
+  "stream": true,
+  "think": true,
+  "keep_alive": "5m",
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a coding assistant. Use tools to read files."
+    },
+    {
+      "role": "user",
+      "content": "What is the value of x in a.py? Read the file first."
+    },
+    {
+      "role": "assistant",
+      "content": "",
+      "thinking": "Okay, the user is asking for the value of x in a.py and tells me to read the file first. Let me see. The tools provided include a function called read_file that takes a relative path. So, I need to use that function to read the contents of a.py. The path would be 'a.py' since it's a relative path. I should call read_file with the argument {\"path\": \"a.py\"} to get the file's content. Once I have the content, I can then search for the variable x and provide its value. But first, the tool call is necessary.\n",
+      "tool_calls": [
+        {
+          "id": "call_cjyidtrl",
+          "function": {
+            "index": 0,
+            "name": "read_file",
+            "arguments": {
+              "path": "a.py"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": "x = 41",
+      "tool_name": "read_file"
+    }
+  ],
+  "options": {
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20,
+    "seed": 0,
+    "num_ctx": 8192,
+    "num_predict": 400
+  },
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "read_file",
+        "description": "Read a text file.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "description": "Relative path."
+            }
+          },
+          "required": [
+            "path"
+          ]
+        }
+      }
+    }
+  ]
+}

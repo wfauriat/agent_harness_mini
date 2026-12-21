@@ -1,0 +1,212 @@
+{
+  "server": {
+    "version": "0.17.5"
+  },
+  "model": "qwen3:8b",
+  "P2": {
+    "tool_call": {
+      "id": "call_cjyidtrl",
+      "function": {
+        "index": 0,
+        "name": "read_file",
+        "arguments": {
+          "path": "a.py"
+        }
+      }
+    },
+    "has_id": true,
+    "done_reason": "stop",
+    "accepts_tool_name": true,
+    "answer_uses_result": true,
+    "tool_name_changes_prompt": false
+  },
+  "P3": {
+    "calls": 2,
+    "chunks_with_calls": 2,
+    "calls_per_chunk": [
+      1,
+      1
+    ],
+    "arguments_are_objects": true,
+    "done_reason": "stop",
+    "total_chunks": 101
+  },
+  "P4": {
+    "rows": [
+      {
+        "request": "cold",
+        "prompt_eval_count": 2911,
+        "prompt_eval_ms": 1383.1
+      },
+      {
+        "request": "identical",
+        "prompt_eval_count": 2911,
+        "prompt_eval_ms": 24.0
+      },
+      {
+        "request": "extended",
+        "prompt_eval_count": 2926,
+        "prompt_eval_ms": 32.0
+      },
+      {
+        "request": "changed first line",
+        "prompt_eval_count": 2945,
+        "prompt_eval_ms": 1383.6
+      }
+    ]
+  },
+  "P6": {
+    "available": true,
+    "sample": {
+      "token": "Hello",
+      "logprob": -0.036173898726701736,
+      "bytes": [
+        72,
+        101,
+        108,
+        108,
+        111
+      ],
+      "top_logprobs": [
+        {
+          "token": "Hello",
+          "logprob": -0.036173898726701736,
+          "bytes": [
+            72,
+            101,
+            108,
+            108,
+            111
+          ]
+        },
+        {
+          "token": "Hi",
+          "logprob": -3.3437376022338867,
+          "bytes": [
+            72,
+            105
+          ]
+        }
+      ]
+    }
+  },
+  "P7": {
+    "think=true": {
+      "thinking_chars": 1310,
+      "content": "221 is not prime because it can be factored into 13 × 17.",
+      "eval_count": 511,
+      "done_reason": "stop",
+      "wall_s": 11.59
+    },
+    "think=false": {
+      "thinking_chars": 0,
+      "content": "No, 221 is not prime; it is divisible by 13 and 17.",
+      "eval_count": 23,
+      "done_reason": "stop",
+      "wall_s": 1.91
+    }
+  },
+  "P8": {
+    "three_runs_identical": true,
+    "identical_after_another_prompt": true,
+    "other_seed_differs": true
+  },
+  "P9": {
+    "tool_definition_as_rendered": "{\"type\": \"function\", \"function\": {read_file Read a text file. {object <nil> <nil> [path] {\"path\":{\"type\":\"string\",\"description\":\"Relative path.\"}}}}}",
+    "prompt_tokens": {
+      "sent through /api/chat": 162,
+      "debug rendering, sent raw": 162,
+      "same with a JSON definition": 181
+    },
+    "inlined_call_text_is_rendered": true,
+    "call_kept_when_message_has_text": false,
+    "late_system_note_moved_to_top": true,
+    "thinking_kept_within_turn": true,
+    "thinking_kept_after_new_user_message": false,
+    "old_user_message_unchanged_by_new_turn": false
+  },
+  "P5": {
+    "num_ctx": 2048,
+    "one long message": {
+      "prompt_eval_count": 2048,
+      "answer": "unknown",
+      "saw_start": false
+    },
+    "long history": {
+      "prompt_eval_count": 688,
+      "answer": "unknown",
+      "saw_start": false
+    },
+    "long history, truncate=false": {
+      "rejected": "400: {\"error\":\"the input length exceeds the context length\"}"
+    },
+    "overflow while decoding, default": {
+      "prompt_plus_output": 2110,
+      "passed_the_window": true,
+      "done_reason": "length"
+    },
+    "overflow while decoding, shift=false": {
+      "prompt_plus_output": 2048,
+      "passed_the_window": false,
+      "done_reason": "length"
+    }
+  },
+  "P1": {
+    "rows": [
+      {
+        "num_ctx": 8192,
+        "full_gpu": true,
+        "gpu_percent": 100,
+        "size_gb": 6.56,
+        "decode_tps": 46.7,
+        "load_s": 5.1
+      },
+      {
+        "num_ctx": 12288,
+        "full_gpu": true,
+        "gpu_percent": 100,
+        "size_gb": 7.18,
+        "decode_tps": 46.4,
+        "load_s": 5.1
+      },
+      {
+        "num_ctx": 16384,
+        "full_gpu": true,
+        "gpu_percent": 100,
+        "size_gb": 7.79,
+        "decode_tps": 46.1,
+        "load_s": 5.1
+      },
+      {
+        "num_ctx": 18432,
+        "full_gpu": false,
+        "gpu_percent": 89,
+        "size_gb": 8.1,
+        "decode_tps": 22.1,
+        "load_s": 5.3
+      },
+      {
+        "num_ctx": 24576,
+        "full_gpu": false,
+        "gpu_percent": 83,
+        "size_gb": 9.07,
+        "decode_tps": 15.9,
+        "load_s": 5.3
+      },
+      {
+        "num_ctx": 32768,
+        "full_gpu": false,
+        "gpu_percent": 74,
+        "size_gb": 10.33,
+        "decode_tps": 10.8,
+        "load_s": 7.1
+      }
+    ],
+    "largest_full_gpu": 16384,
+    "filled": {
+      "prompt_tokens": 10730,
+      "prefill_tps": 1788.2,
+      "decode_tps": 36.2
+    }
+  }
+}

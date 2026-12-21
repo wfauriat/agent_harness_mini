@@ -1,0 +1,20 @@
+{
+  "model": "qwen3:8b",
+  "stream": true,
+  "think": false,
+  "keep_alive": "5m",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Is 221 prime? Answer in one sentence."
+    }
+  ],
+  "options": {
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20,
+    "seed": 0,
+    "num_ctx": 8192,
+    "num_predict": 1200
+  }
+}

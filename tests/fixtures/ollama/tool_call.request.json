@@ -1,0 +1,45 @@
+{
+  "model": "qwen3:8b",
+  "stream": true,
+  "think": true,
+  "keep_alive": "5m",
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a coding assistant. Use tools to read files."
+    },
+    {
+      "role": "user",
+      "content": "What is the value of x in a.py? Read the file first."
+    }
+  ],
+  "options": {
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20,
+    "seed": 0,
+    "num_ctx": 8192,
+    "num_predict": 400
+  },
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "read_file",
+        "description": "Read a text file.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "description": "Relative path."
+            }
+          },
+          "required": [
+            "path"
+          ]
+        }
+      }
+    }
+  ]
+}
