@@ -1,0 +1,207 @@
+"""The agent loop: a state machine driven by normalised stop reasons."""
+
+import asyncio
+import random
+import time
+from collections.abc import Awaitable, Callable
+from enum import StrEnum
+from typing import Any
+
+from hc.context.manager import project
+from hc.core.errors import ProviderError, ProviderRateLimited
+from hc.core.types import (
+    Frozen,
+    Message,
+    ModelResponse,
+    ModelStep,
+    Role,
+    StopReason,
+    ToolCall,
+    ToolRound,
+    Usage,
+    UserInput,
+    text_message,
+)
+from hc.providers.base import Completed, ModelRequest, Provider, Reasoning
+from hc.runtime.sink import EventSink
+from hc.session.store import SessionStore
+from hc.tools.base import ToolContext, error_output
+from hc.tools.executor import ToolExecutor, as_result
+
+MAX_RESUMES = 5
+MAX_RATE_LIMIT_WAITS = 5
+
+
+class Limits(Frozen):
+    max_steps: int = 40  # per turn
+    max_cost_usd: float | None = None  # per session
+    max_turn_s: float | None = None  # checked between steps
+    max_output_tokens: int = 4096
+    hard_output_cap: int = 8192  # for the retry after a truncated tool call
+
+
+class TurnEnd(StrEnum):
+    ANSWERED = "answered"
+    TRUNCATED = "truncated"
+    REFUSED = "refused"
+    CONTEXT_FULL = "context_full"
+    STOPPED = "stopped"  # an unexpected stop reason, or too many pauses
+    STEP_LIMIT = "step_limit"
+    COST_LIMIT = "cost_limit"
+    TIME_LIMIT = "time_limit"
+
+
+class AgentLoop:
+    def __init__(
+        self,
+        *,
+        provider: Provider,
+        model: str,
+        system: str,
+        executor: ToolExecutor,
+        store: SessionStore,
+        sink: EventSink,
+        limits: Limits | None = None,
+        reasoning: Reasoning = "high",
+        options: dict[str, Any] | None = None,
+        price: Callable[[Usage], float] = lambda usage: 0.0,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        self.provider = provider
+        self.model = model
+        self.system = system
+        self.tools = executor.registry.specs()
+        self.executor = executor
+        self.store = store
+        self.sink = sink
+        self.limits = limits or Limits()
+        self.reasoning: Reasoning = reasoning
+        self.options = options or {}
+        self.price = price
+        self.sleep = sleep
+        self.cost_usd = sum(
+            price(e.response.usage) for e in store.events if isinstance(e, ModelStep)
+        )
+
+    async def run_turn(self, user_text: str, ctx: ToolContext) -> TurnEnd:
+        try:
+            return await self._run_turn(user_text, ctx)
+        finally:
+            self.store.flush_durably()
+
+    async def _run_turn(self, user_text: str, ctx: ToolContext) -> TurnEnd:
+        self.store.append(UserInput(message=text_message(Role.USER, user_text)))
+        started = time.monotonic()
+        steps = resumes = 0
+        budget = self.limits.max_output_tokens
+        while True:
+            if reached := self._limit_reached(steps, time.monotonic() - started):
+                await self.sink.note(f"Stopped: {reached.replace('_', ' ')} reached.")
+                return reached
+            steps += 1
+            response = await self._model_step(budget)
+            calls = response.message.tool_calls()
+            match response.stop:
+                case StopReason.TOOL_USE | StopReason.END_TURN if calls:
+                    await self._tool_round(calls, ctx)
+                case StopReason.END_TURN:
+                    return TurnEnd.ANSWERED
+                case StopReason.MAX_TOKENS if calls:
+                    # A truncated call can still parse, as a valid but shortened object.
+                    self._answer_unrun(
+                        calls,
+                        "Not run: the output limit was reached while writing this call. "
+                        "Split large content into smaller steps.",
+                    )
+                    budget = max(budget, min(budget * 2, self.limits.hard_output_cap))
+                case StopReason.MAX_TOKENS:
+                    await self.sink.note("The answer was cut off at the output limit.")
+                    return TurnEnd.TRUNCATED
+                case StopReason.PAUSED if not calls and resumes < MAX_RESUMES:
+                    resumes += 1  # the unchanged history is sent again
+                case StopReason.REFUSAL:
+                    self._answer_unrun(calls, "Not run: the response was declined.")
+                    await self.sink.refusal(response.stop_detail)
+                    return TurnEnd.REFUSED
+                case StopReason.CONTEXT_OVERFLOW:
+                    self._answer_unrun(calls, "Not run: the context window is full.")
+                    await self.sink.note("The conversation no longer fits the context window.")
+                    return TurnEnd.CONTEXT_FULL
+                case _:
+                    self._answer_unrun(calls, "Not run: the response ended unexpectedly.")
+                    detail = f" ({response.stop_detail})" if response.stop_detail else ""
+                    await self.sink.note(f"The model stopped: {response.stop}{detail}.")
+                    return TurnEnd.STOPPED
+
+    def _limit_reached(self, steps: int, elapsed_s: float) -> TurnEnd | None:
+        limits = self.limits
+        if steps >= limits.max_steps:
+            return TurnEnd.STEP_LIMIT
+        if limits.max_cost_usd is not None and self.cost_usd >= limits.max_cost_usd:
+            return TurnEnd.COST_LIMIT
+        if limits.max_turn_s is not None and elapsed_s >= limits.max_turn_s:
+            return TurnEnd.TIME_LIMIT
+        return None
+
+    async def _model_step(self, max_output_tokens: int) -> ModelResponse:
+        request = ModelRequest(
+            model=self.model,
+            system=self.system,
+            tools=self.tools,
+            messages=project(self.store.events),
+            max_output_tokens=max_output_tokens,
+            reasoning=self.reasoning,
+            options=self.options,
+        )
+        response = await self._stream_with_waits(request)
+        self.store.append(ModelStep(response=response, model=self.model))
+        cost = self.price(response.usage)
+        self.cost_usd += cost
+        await self.sink.usage(response.usage, cost)
+        return response
+
+    async def _stream_with_waits(self, request: ModelRequest) -> ModelResponse:
+        waits = 0
+        while True:
+            try:
+                return await self._stream(request)
+            except ProviderRateLimited:
+                if waits == MAX_RATE_LIMIT_WAITS:
+                    raise
+                delay = 5 * 2**waits * random.uniform(0.8, 1.2)
+                waits += 1
+                await self.sink.note(f"Rate limited; trying again in {delay:.0f} s.")
+                await self.sleep(delay)
+
+    async def _stream(self, request: ModelRequest) -> ModelResponse:
+        started = time.monotonic()
+        ttft_ms: int | None = None
+
+        def elapsed_ms() -> int:
+            return int((time.monotonic() - started) * 1000)
+
+        response: ModelResponse | None = None
+        async for event in self.provider.stream(request):
+            if isinstance(event, Completed):
+                response = event.response
+                continue
+            if ttft_ms is None:
+                ttft_ms = elapsed_ms()
+            await self.sink.stream(event)
+        if response is None:
+            raise ProviderError("the stream ended before the response was complete")
+        return response.model_copy(update={"latency_ms": elapsed_ms(), "ttft_ms": ttft_ms})
+
+    async def _tool_round(self, calls: list[ToolCall], ctx: ToolContext) -> None:
+        try:
+            message, durations = await self.executor.run_round(calls, ctx)
+        except BaseException:  # cancellation included: never leave a call without a result
+            self._answer_unrun(calls, "Outcome unknown: the round was cut short.")
+            raise
+        self.store.append(ToolRound(message=message, durations_ms=durations))
+
+    def _answer_unrun(self, calls: list[ToolCall], reason: str) -> None:
+        if calls:
+            results = tuple(as_result(call, error_output(reason)) for call in calls)
+            message = Message(role=Role.TOOL, parts=results)
+            self.store.append(ToolRound(message=message, durations_ms={}))

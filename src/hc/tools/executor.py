@@ -1,0 +1,122 @@
+"""Prepare, decide and execute one round of tool calls."""
+
+import asyncio
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from pydantic import BaseModel
+
+from hc.core.types import Message, Role, ToolCall, ToolResult
+from hc.policy.permissions import Decision, PermissionPolicy
+from hc.runtime.sink import EventSink
+from hc.tools.base import (
+    Tool,
+    ToolContext,
+    ToolOutput,
+    ToolRegistry,
+    error_output,
+    validate_call,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Prepared:
+    """A call after lookup and validation. Either `error` is set, or `tool` and `args` are."""
+
+    call: ToolCall
+    tool: Tool[Any] | None = None
+    args: BaseModel | None = None
+    error: ToolOutput | None = None
+
+
+def as_result(call: ToolCall, out: ToolOutput) -> ToolResult:
+    return ToolResult(call_id=call.id, content=list(out.content), is_error=out.is_error)
+
+
+def ordered_batches[P: Prepared](prepared: Sequence[P]) -> list[list[P]]:
+    """Consecutive parallel-safe calls form one batch; every other call runs alone."""
+    batches: list[list[P]] = []
+    previous_safe = False
+    for p in prepared:
+        safe = p.error is None and p.tool is not None and p.tool.parallel_safe
+        if safe and previous_safe:
+            batches[-1].append(p)
+        else:
+            batches.append([p])
+        previous_safe = safe
+    return batches
+
+
+class ToolExecutor:
+    def __init__(self, registry: ToolRegistry, policy: PermissionPolicy, sink: EventSink) -> None:
+        self.registry = registry
+        self.policy = policy
+        self.sink = sink
+
+    def prepare(self, call: ToolCall) -> Prepared:
+        tool = self.registry.get(call.name)
+        if tool is None:
+            known = ", ".join(self.registry.names)
+            return Prepared(
+                call, error=error_output(f"Unknown tool {call.name!r}. Available tools: {known}.")
+            )
+        args = validate_call(tool, call)
+        if isinstance(args, ToolOutput):
+            return Prepared(call, tool, error=args)
+        return Prepared(call, tool, args)
+
+    async def run_round(
+        self, calls: Sequence[ToolCall], ctx: ToolContext
+    ) -> tuple[Message, dict[str, int]]:
+        prepared: list[Prepared] = []
+        seen: set[str] = set()
+        for call in calls:
+            # Decisions are keyed by id, so a repeated id could borrow another call's approval.
+            if call.id in seen:
+                prepared.append(Prepared(call, error=error_output("Not run: repeated call id.")))
+            else:
+                prepared.append(self.prepare(call))
+            seen.add(call.id)
+        decisions = await self.policy.decide_round([p for p in prepared if p.error is None], ctx)
+        return await self.execute(prepared, decisions, ctx)
+
+    async def execute(
+        self, prepared: Sequence[Prepared], decisions: Mapping[str, Decision], ctx: ToolContext
+    ) -> tuple[Message, dict[str, int]]:
+        """Run calls whose decisions are already made. Asks nobody."""
+        durations: dict[str, int] = {}
+
+        async def one(p: Prepared) -> ToolResult:
+            started = time.monotonic()
+            await self.sink.tool_started(p.call)
+            out = await self._run_one(p, decisions.get(p.call.id), ctx)
+            durations[p.call.id] = int((time.monotonic() - started) * 1000)
+            await self.sink.tool_finished(p.call.id, out)
+            return as_result(p.call, out)
+
+        results: list[ToolResult] = []
+        for batch in ordered_batches(prepared):
+            async with asyncio.TaskGroup() as group:
+                tasks = [group.create_task(one(p)) for p in batch]
+            results += [task.result() for task in tasks]
+        return Message(role=Role.TOOL, parts=tuple(results)), durations
+
+    async def _run_one(
+        self, p: Prepared, decision: Decision | None, ctx: ToolContext
+    ) -> ToolOutput:
+        if p.error is not None:
+            return p.error
+        if decision is None or not decision.allowed:
+            message = decision.message_for_model if decision else ""
+            return error_output(message or "Not permitted.")
+        assert p.tool is not None
+        deadline = asyncio.timeout(p.tool.timeout_s)
+        try:
+            async with deadline:
+                return await p.tool.run(p.args, ctx)
+        except Exception as error:  # a failing tool is a result; cancellation still propagates
+            if deadline.expired():
+                return error_output(f"{p.tool.name} timed out after {p.tool.timeout_s:g} s.")
+            return error_output(f"{p.tool.name} failed: {type(error).__name__}: {error}")

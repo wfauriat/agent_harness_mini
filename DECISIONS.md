@@ -74,3 +74,41 @@ seed 1 differed. One prompt of up to 80 output tokens, without thinking, so not 
 - `prompt_eval_count` can be used directly as the exact size of the last request (M2, M6).
 - At session start, check `/api/ps` and warn if the model is not fully on the GPU.
 - The append-only invariant (M1) holds for the neutral request, not for the rendered Qwen3 prompt.
+
+## M1 (21 December 2026)
+
+### Additions and deviations
+
+- **`run_turn` returns a `TurnEnd`** (answered, truncated, refused, step limit...), where the note returns
+  nothing. `hc run` and the evaluation need to know how a turn ended.
+- **`latency_ms` is only on `ModelResponse`**, as SPEC Section 4.1 says; the note also has it on `ModelStep`.
+  The loop measures it, with `ttft_ms`.
+- **`EventSink` lives in `runtime/sink.py`**, which Section 3.1 does not list, so that the executor can use it
+  without importing the loop.
+- **`ToolExecutor` is already complete except for hooks and output shaping** (M3 and M6), because the M1 tests
+  on bad calls need it.
+- **Interfaces grow with their milestone.** `ToolContext` has only `workspace` and `session_id`;
+  `EventSink.approval_needed`, `PermissionEngine.classify` and `resolve`, and `SessionStore.load` come with
+  M3 to M5. For the parallel plan of Section 17 they would have to be added first.
+- **Deferred:** compaction, notes and runaway detection to M6, the precise interruption messages and the
+  `Interruption` event to M7. Until then an overflow ends the turn with a message, and a round that is cut
+  short gives every call the result "Outcome unknown".
+- **Not planned:** steering in mid-turn (note, Section 8.5). The specification does not ask for it.
+
+### Problems found in the note's sketches
+
+- **Overflow loops.** `CONTEXT_OVERFLOW` compacts and continues without a counter, though Section 8.1 says
+  "retries the step once". M6 must count.
+- **Overflow leaves an empty assistant message** in the projection, which vendor APIs reject. The projection
+  skips messages without parts.
+- **A stream without `Completed`** makes `_model_step` fail on an unbound variable. It is a `ProviderError` here.
+- **Repeated call ids.** Results and decisions are keyed by id, so a second call with the same id could run on
+  the first one's approval. Here the second is refused.
+- **Timeouts.** `except TimeoutError` also catches a tool's own `TimeoutError` and reports the wrong cause.
+  Checking `deadline.expired()` tells them apart.
+- **Calls with an unexpected stop reason.** The `case _ if not calls` arm lets calls run after `OTHER` or a sixth
+  `PAUSED`. Here calls run only after `TOOL_USE` or `END_TURN`.
+- **"Immutable and hashable"** (Section 2.2) is too strong: `frozen=True` is shallow, and a message that holds a
+  dict is not hashable.
+- **Checkpoint order.** The loop records `UserInput` before `Checkpoint`, so rewinding to the checkpoint would
+  keep the undone request. M5 should record the checkpoint first.
