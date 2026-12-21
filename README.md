@@ -8,3 +8,7 @@ Deviations and measurements are in `DECISIONS.md`.
     uv run hc probe ollama        # measure the local Ollama server
 
 `examples/toy_repo` is broken on purpose: two failing tests and one lint error.
+
+Live tests are skipped unless selected:
+
+    uv run pytest -m ollama tests/live

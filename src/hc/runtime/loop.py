@@ -3,13 +3,15 @@
 import asyncio
 import random
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from enum import StrEnum
 from typing import Any
 
-from hc.context.manager import project
+from hc.context.manager import ContextBudget, project
 from hc.core.errors import ProviderError, ProviderRateLimited
 from hc.core.types import (
+    Compaction,
+    Event,
     Frozen,
     Message,
     ModelResponse,
@@ -27,6 +29,8 @@ from hc.runtime.sink import EventSink
 from hc.session.store import SessionStore
 from hc.tools.base import ToolContext, error_output
 from hc.tools.executor import ToolExecutor, as_result
+
+type Compactor = Callable[[ModelRequest, Sequence[Event]], Awaitable[Compaction]]
 
 MAX_RESUMES = 5
 MAX_RATE_LIMIT_WAITS = 5
@@ -64,6 +68,8 @@ class AgentLoop:
         limits: Limits | None = None,
         reasoning: Reasoning = "high",
         options: dict[str, Any] | None = None,
+        compact: Compactor | None = None,
+        compaction_threshold: float = 0.8,
         price: Callable[[Usage], float] = lambda usage: 0.0,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
@@ -77,6 +83,12 @@ class AgentLoop:
         self.limits = limits or Limits()
         self.reasoning: Reasoning = reasoning
         self.options = options or {}
+        self.compact = compact
+        self.budget = ContextBudget(
+            window=provider.capabilities.context_window,
+            reserve=self.limits.max_output_tokens,
+            threshold=compaction_threshold,
+        )
         self.price = price
         self.sleep = sleep
         self.cost_usd = sum(
@@ -93,13 +105,19 @@ class AgentLoop:
         self.store.append(UserInput(message=text_message(Role.USER, user_text)))
         started = time.monotonic()
         steps = resumes = 0
-        budget = self.limits.max_output_tokens
+        overflowed = False
+        output_cap = self.limits.max_output_tokens
         while True:
             if reached := self._limit_reached(steps, time.monotonic() - started):
                 await self.sink.note(f"Stopped: {reached.replace('_', ' ')} reached.")
                 return reached
             steps += 1
-            response = await self._model_step(budget)
+            request = await self._fitting_request()
+            if request is None:
+                return await self._context_full()
+            room = self.budget.room(request)
+            request = request.model_copy(update={"max_output_tokens": min(output_cap, room)})
+            response = await self._model_step(request)
             calls = response.message.tool_calls()
             match response.stop:
                 case StopReason.TOOL_USE | StopReason.END_TURN if calls:
@@ -113,7 +131,7 @@ class AgentLoop:
                         "Not run: the output limit was reached while writing this call. "
                         "Split large content into smaller steps.",
                     )
-                    budget = max(budget, min(budget * 2, self.limits.hard_output_cap))
+                    output_cap = max(output_cap, min(output_cap * 2, self.limits.hard_output_cap))
                 case StopReason.MAX_TOKENS:
                     await self.sink.note("The answer was cut off at the output limit.")
                     return TurnEnd.TRUNCATED
@@ -124,9 +142,11 @@ class AgentLoop:
                     await self.sink.refusal(response.stop_detail)
                     return TurnEnd.REFUSED
                 case StopReason.CONTEXT_OVERFLOW:
+                    # The estimate was too low. Compact and try again, once per turn.
                     self._answer_unrun(calls, "Not run: the context window is full.")
-                    await self.sink.note("The conversation no longer fits the context window.")
-                    return TurnEnd.CONTEXT_FULL
+                    if overflowed or not await self._compact(request):
+                        return await self._context_full()
+                    overflowed = True
                 case _:
                     self._answer_unrun(calls, "Not run: the response ended unexpectedly.")
                     detail = f" ({response.stop_detail})" if response.stop_detail else ""
@@ -143,18 +163,39 @@ class AgentLoop:
             return TurnEnd.TIME_LIMIT
         return None
 
-    async def _model_step(self, max_output_tokens: int) -> ModelResponse:
-        request = ModelRequest(
+    async def _context_full(self) -> TurnEnd:
+        await self.sink.note("The conversation no longer fits the context window.")
+        return TurnEnd.CONTEXT_FULL
+
+    def _request(self) -> ModelRequest:
+        return ModelRequest(
             model=self.model,
             system=self.system,
             tools=self.tools,
             messages=project(self.store.events),
-            max_output_tokens=max_output_tokens,
+            max_output_tokens=self.limits.max_output_tokens,
             reasoning=self.reasoning,
             options=self.options,
         )
+
+    async def _fitting_request(self) -> ModelRequest | None:
+        """The next request, after compaction if it is due; None if it still does not fit."""
+        request = self._request()
+        if self.budget.needs_compaction(request) and await self._compact(request):
+            request = self._request()
+        return request if self.budget.fits(request) else None
+
+    async def _compact(self, request: ModelRequest) -> bool:
+        """Runs between steps only, when every call has its result."""
+        if self.compact is None:
+            return False
+        self.store.append(await self.compact(request, self.store.events))
+        return True
+
+    async def _model_step(self, request: ModelRequest) -> ModelResponse:
         response = await self._stream_with_waits(request)
         self.store.append(ModelStep(response=response, model=self.model))
+        self.budget.observe(request, response)
         cost = self.price(response.usage)
         self.cost_usd += cost
         await self.sink.usage(response.usage, cost)

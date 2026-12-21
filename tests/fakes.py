@@ -89,9 +89,10 @@ class Harness:
         script: Iterable[ModelResponse | Exception],
         tools: list[Tool[Any]] | None = None,
         policy: Any = None,
+        context_window: int = 200_000,
         **loop_options: Any,
     ) -> None:
-        self.provider = ScriptedProvider(script)
+        self.provider = ScriptedProvider(script, context_window=context_window)
         self.store = MemoryStore()
         self.sink = RecordingSink()
         registry = ToolRegistry([Echo()] if tools is None else tools)

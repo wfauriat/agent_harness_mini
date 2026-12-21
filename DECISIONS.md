@@ -112,3 +112,36 @@ seed 1 differed. One prompt of up to 80 output tokens, without thinking, so not 
   dict is not hashable.
 - **Checkpoint order.** The loop records `UserInput` before `Checkpoint`, so rewinding to the checkpoint would
   keep the undone request. M5 should record the checkpoint first.
+
+## M2 (21 December 2026)
+
+### Additions and deviations
+
+- **`src/hc/config.py`**, not listed in Section 3.1, holds the profiles. `local` is built in, with
+  `num_ctx = 16384`; `~/.config/hc/config.toml` overrides single settings.
+- **Every request sends `truncate: false` and `shift: false`**, so an overflow is an error, not a silent cut.
+  The adapter turns that error into `CONTEXT_OVERFLOW`.
+- **Calls are written into `content` as `<tool_call>` text** when the message also has text, even just white
+  space, or has several calls. The template drops the calls in the first case, and puts them all into one
+  `<tool_call>` block in the second, which is not Qwen's format. This is tied to the Qwen3 template: check it
+  again (`hc probe ollama --only P9`) before using another model.
+- **Notes are `user` messages** in `<system-note>` tags (M0, P9).
+- **Failed results start with `Error: `**, because the template cannot show `is_error`.
+- **Calls that arrive as text are recovered** (note, Section 3.5): `<tool_call>` text in the answer is parsed,
+  and malformed JSON goes back to the model as an error result.
+- **Budget guard.** `ContextBudget` takes the size of the last request from its usage and estimates what was
+  added, at 3 characters per token. Measured on the toy repository's code: 883 estimated for 682 real tokens
+  from nothing, 1,565 for 1,353 with a measured history. Text full of digits is denser (about 2.3 characters
+  per token in the P1 filler) and can be underestimated; the overflow error then triggers the compaction.
+- **The threshold bites early.** Section 7.1 of the note counts the output reserve inside the 80%, so with
+  16,384 tokens and a reserve of 4,096 compaction is due at about 9,000 tokens of prompt.
+- **The larger output cap after a truncated call** is limited to the room left, or it would itself overflow.
+- **An overflow compacts and retries once per turn**, which closes the endless loop found in M1.
+
+### Deferred
+
+- **Compaction itself** (the summary request) is M6. M2 has the trigger, tested with a stand-in compactor.
+  Until M6, a session that no longer fits ends its turn with a message.
+- **The wire log** (Section 11) has no milestone in the specification. Planned for M5, with the session
+  directory, since `hc inspect` in M8 reads it.
+- **The warning when the model is not fully on the GPU** comes with the command line in M7.

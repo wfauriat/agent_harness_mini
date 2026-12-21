@@ -101,6 +101,11 @@ class Usage(Frozen):
     decode_ms: float | None = None
     load_ms: float | None = None
 
+    @property
+    def prompt_tokens(self) -> int:
+        """The whole prompt: cached tokens are reported apart from input_tokens."""
+        return self.input_tokens + (self.cache_read_tokens or 0) + (self.cache_write_tokens or 0)
+
 
 class ModelResponse(Frozen):
     message: Message

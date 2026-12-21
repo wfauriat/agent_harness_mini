@@ -1,0 +1,93 @@
+{
+  "model": "qwen3:8b",
+  "stream": true,
+  "keep_alive": "30m",
+  "think": true,
+  "truncate": false,
+  "shift": false,
+  "options": {
+    "seed": 0,
+    "num_ctx": 8192,
+    "num_predict": 100
+  },
+  "messages": [
+    {
+      "role": "system",
+      "content": "Be brief."
+    },
+    {
+      "role": "user",
+      "content": "Read the files."
+    },
+    {
+      "role": "assistant",
+      "content": "",
+      "thinking": "one call",
+      "tool_calls": [
+        {
+          "id": "1",
+          "function": {
+            "name": "read_file",
+            "arguments": {
+              "path": "a.py"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_name": "read_file",
+      "content": "x = 1"
+    },
+    {
+      "role": "assistant",
+      "content": "<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"b.py\"}}\n</tool_call>",
+      "thinking": "blank text"
+    },
+    {
+      "role": "tool",
+      "tool_name": "read_file",
+      "content": "Error: gone"
+    },
+    {
+      "role": "assistant",
+      "content": "Both.\n<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"c.py\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"d.py\"}}\n</tool_call>"
+    },
+    {
+      "role": "tool",
+      "tool_name": "read_file",
+      "content": "x = 1"
+    },
+    {
+      "role": "tool",
+      "tool_name": "read_file",
+      "content": "x = 1"
+    },
+    {
+      "role": "user",
+      "content": "<system-note>\nStep budget at 80%.\n</system-note>"
+    },
+    {
+      "role": "assistant",
+      "content": "Reading.\n<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"é.py\"}}\n</tool_call>"
+    },
+    {
+      "role": "tool",
+      "tool_name": "read_file",
+      "content": "x = 1"
+    }
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "read_file",
+        "description": "Read a file.",
+        "parameters": {
+          "type": "object"
+        }
+      }
+    }
+  ]
+}

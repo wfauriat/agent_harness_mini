@@ -1,5 +1,6 @@
-"""What the model sees of the event log. Budget and compaction arrive in M6."""
+"""What the model sees of the event log, and how much room is left. Compaction arrives in M6."""
 
+import json
 from collections.abc import Iterable
 
 from hc.core.types import (
@@ -7,12 +8,61 @@ from hc.core.types import (
     Compaction,
     Event,
     Message,
+    ModelResponse,
     ModelStep,
     Rewind,
     SystemNote,
     ToolRound,
     UserInput,
 )
+from hc.providers.base import ModelRequest
+
+CHARS_PER_TOKEN = 3  # on the low side for code, so that estimates err towards too large
+MESSAGE_OVERHEAD = 8  # role markers and the like
+
+
+def estimate_tokens(text: str) -> int:
+    return len(text) // CHARS_PER_TOKEN + 1
+
+
+def estimate_message(message: Message) -> int:
+    # raw repeats the parts in the vendor's form, so it is not counted
+    size = sum(estimate_tokens(part.model_dump_json()) for part in message.parts)
+    return size + MESSAGE_OVERHEAD
+
+
+class ContextBudget:
+    """Measures requests: the last one exactly, from its usage, and what was added by estimate."""
+
+    def __init__(self, window: int, reserve: int, threshold: float = 0.8) -> None:
+        self.window = window
+        self.reserve = reserve  # room kept for the output
+        self.threshold = threshold
+        self._known: tuple[Message, ...] = ()
+        self._known_tokens = 0
+
+    def observe(self, request: ModelRequest, response: ModelResponse) -> None:
+        if response.usage.prompt_tokens and response.message.parts:
+            self._known = (*request.messages, response.message)
+            self._known_tokens = response.usage.prompt_tokens + response.usage.output_tokens
+
+    def used(self, request: ModelRequest) -> int:
+        n = len(self._known)
+        if n and request.messages[:n] == self._known:
+            return self._known_tokens + sum(map(estimate_message, request.messages[n:]))
+        tools = json.dumps([tool.model_dump() for tool in request.tools])
+        fixed = estimate_tokens(request.system) + estimate_tokens(tools)
+        return fixed + sum(map(estimate_message, request.messages))
+
+    def room(self, request: ModelRequest) -> int:
+        """Tokens left for the output."""
+        return self.window - self.used(request)
+
+    def needs_compaction(self, request: ModelRequest) -> bool:
+        return self.used(request) + self.reserve > self.threshold * self.window
+
+    def fits(self, request: ModelRequest) -> bool:
+        return self.room(request) >= self.reserve
 
 
 def project(events: Iterable[Event]) -> tuple[Message, ...]:
