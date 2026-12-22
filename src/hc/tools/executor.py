@@ -3,7 +3,7 @@
 import asyncio
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from pydantic import BaseModel
@@ -34,6 +34,15 @@ class Prepared:
     tool: Tool[Any] | None = None
     args: BaseModel | None = None
     error: ToolOutput | None = None
+
+
+@dataclass(slots=True)
+class Progress:
+    """How far a round has come, by position: what an interruption leaves to be answered."""
+
+    started: set[int] = field(default_factory=set)
+    results: dict[int, ToolResult] = field(default_factory=dict)
+    durations_ms: dict[str, int] = field(default_factory=dict)
 
 
 def as_result(call: ToolCall, out: ToolOutput) -> ToolResult:
@@ -80,7 +89,7 @@ class ToolExecutor:
         return Prepared(call, tool, args)
 
     async def run_round(
-        self, calls: Sequence[ToolCall], ctx: ToolContext
+        self, calls: Sequence[ToolCall], ctx: ToolContext, progress: Progress | None = None
     ) -> tuple[Message, dict[str, int]]:
         prepared: list[Prepared] = []
         seen: set[str] = set()
@@ -92,28 +101,35 @@ class ToolExecutor:
                 prepared.append(self.prepare(call))
             seen.add(call.id)
         decisions = await self.policy.decide_round([p for p in prepared if p.error is None], ctx)
-        return await self.execute(prepared, decisions, ctx)
+        return await self.execute(prepared, decisions, ctx, progress)
 
     async def execute(
-        self, prepared: Sequence[Prepared], decisions: Mapping[str, Decision], ctx: ToolContext
+        self,
+        prepared: Sequence[Prepared],
+        decisions: Mapping[str, Decision],
+        ctx: ToolContext,
+        progress: Progress | None = None,
     ) -> tuple[Message, dict[str, int]]:
         """Run calls whose decisions are already made. Asks nobody."""
-        durations: dict[str, int] = {}
+        done = progress or Progress()
 
-        async def one(p: Prepared) -> ToolResult:
+        async def one(position: int, p: Prepared) -> None:
             started = time.monotonic()
             await self.sink.tool_started(p.call)
+            done.started.add(position)
             out = await self._run_one(p, decisions.get(p.call.id), ctx)
-            durations[p.call.id] = int((time.monotonic() - started) * 1000)
+            done.results[position] = as_result(p.call, out)
+            done.durations_ms[p.call.id] = int((time.monotonic() - started) * 1000)
             await self.sink.tool_finished(p.call.id, out)
-            return as_result(p.call, out)
 
-        results: list[ToolResult] = []
+        position = 0
         for batch in ordered_batches(prepared):
             async with asyncio.TaskGroup() as group:
-                tasks = [group.create_task(one(p)) for p in batch]
-            results += [task.result() for task in tasks]
-        return Message(role=Role.TOOL, parts=tuple(results)), durations
+                for p in batch:
+                    group.create_task(one(position, p))
+                    position += 1
+        results = tuple(done.results[i] for i in range(len(prepared)))
+        return Message(role=Role.TOOL, parts=results), done.durations_ms
 
     async def _run_one(
         self, p: Prepared, decision: Decision | None, ctx: ToolContext

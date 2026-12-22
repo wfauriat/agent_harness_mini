@@ -217,6 +217,21 @@ async def test_silence_is_a_no(tmp_path):
     assert is_error and "nobody answered" in text
 
 
+async def test_nobody_is_asked_about_a_call_that_cannot_work(tmp_path):
+    desk = Desk(tmp_path, answers=["allow_once"] * 2)
+    [(is_error, text)] = await desk.round(("edit_file", EDIT))
+    assert is_error and "read the file with read_file before changing it" in text
+    [(is_error, text)] = await desk.round(("write_file", {"path": "a.py", "content": ""}))
+    assert is_error and "read the file with read_file before changing it" in text
+    assert desk.approvals.asked == [] and desk.log[0].rule == "it would fail"
+    # The second edit works only after the first, so there it is for the user to decide.
+    second = EDIT | {"old_string": "x = 2", "new_string": "x = 3"}
+    await desk.round(("read_file", {"path": "a.py"}))
+    out = await desk.round(("edit_file", EDIT), ("edit_file", second))
+    assert [is_error for is_error, _ in out] == [False, False] and len(desk.approvals.asked) == 1
+    assert (desk.root / "a.py").read_text() == "x = 3\n"
+
+
 async def test_requests_show_what_will_happen(tmp_path):
     desk = Desk(tmp_path, answers=["deny"] * 4)
     await desk.round(("read_file", {"path": "a.py"}))

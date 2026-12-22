@@ -45,6 +45,13 @@ class WriteFile(Tool[WriteFileArgs]):
             display=self._diff(args, before),
         )
 
+    def problem(self, args: WriteFileArgs, ctx: ToolContext) -> str | None:
+        try:
+            self._current(args, ctx)
+        except (PathError, FileError) as error:
+            return str(error)
+        return None
+
     def preview(self, args: WriteFileArgs, ctx: ToolContext) -> str:
         try:
             _, before = self._current(args, ctx)

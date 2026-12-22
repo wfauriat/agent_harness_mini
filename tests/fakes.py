@@ -7,12 +7,13 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
-from hc.core.types import Message, ModelResponse, ToolCall, Usage
+from hc.core.types import Message, ModelResponse, ToolCall
 from hc.policy.approval import ApprovalRequest, ApprovalResponse
 from hc.policy.permissions import Decision, Verdict
 from hc.providers.base import ModelRequest, StreamEvent
 from hc.providers.scripted import ScriptedProvider
 from hc.runtime.loop import AgentLoop
+from hc.runtime.sink import StepReport
 from hc.sandbox.base import ExecResult, Sandbox
 from hc.sandbox.process import Finished, run_process
 from hc.session.blobs import BlobStore
@@ -135,6 +136,7 @@ class RecordingSink:
         self.notes: list[str] = []
         self.refusals: list[str | None] = []
         self.finished: list[str] = []
+        self.steps: list[StepReport] = []
 
     async def stream(self, event: StreamEvent) -> None:
         self.streamed.append(event)
@@ -151,8 +153,8 @@ class RecordingSink:
     async def refusal(self, category: str | None) -> None:
         self.refusals.append(category)
 
-    async def usage(self, usage: Usage, cost_usd: float) -> None:
-        pass
+    async def step(self, report: StepReport) -> None:
+        self.steps.append(report)
 
 
 class Harness:

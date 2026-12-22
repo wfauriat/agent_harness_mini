@@ -4,14 +4,42 @@ A small coding-agent harness, built milestone by milestone from `SPEC.md`.
 Deviations and measurements are in `DECISIONS.md`.
 
     uv sync
-    uv run pytest                 # offline unit tests
-    uv run hc probe ollama        # measure the local Ollama server
+    uv run hc chat --workspace DIR            # talk to the agent about a project
+    uv run hc run --mode autonomous "task"    # one task, without questions
+    uv run hc resume                          # go on with the latest session
+    uv run pytest                             # offline unit tests
+    uv run hc probe ollama                    # measure the local Ollama server
 
 `examples/toy_repo` is broken on purpose: two failing tests and one lint error.
 
 Live tests are skipped unless selected:
 
     uv run pytest -m ollama tests/live
+
+## Talking to the agent
+
+Before the first session, make `pytest` and `ruff` available to the agent (`read_only`, under Configuration). To try
+things out, use a copy:
+
+    cp -r examples/toy_repo /tmp/toy
+    uv run hc chat --workspace /tmp/toy
+
+| In a chat | |
+| :-- | :-- |
+| `/mode plan` | change what the agent may do without asking |
+| `/think off` | answer without thinking first: faster, less careful |
+| `/undo`, `/undo 2` | take back the last turn, or turn 2 and all later ones |
+| Ctrl-C | interrupt the turn; the conversation goes on with your next message |
+| `/exit`, Ctrl-D | leave |
+
+When the agent asks for approval, `y` allows the call once, `s` for the rest of the session and `n` denies it. Anything
+longer denies it too, and tells the agent what to do instead.
+
+Options: `--mode`, `--profile`, `--hide-thinking`, and `--wire off|on|full` for the log of the model traffic. `hc run`
+is read-only unless a mode is given. It prints only the answer to standard output, so it can be used in a pipe.
+
+The line after each answer shows the tokens read and written with their speed, the share of the context window in use,
+and why the model stopped. The number of tokens read includes those that Ollama still had in its cache.
 
 ## Safety
 

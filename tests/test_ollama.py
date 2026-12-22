@@ -187,6 +187,31 @@ async def test_calls_left_in_the_text_are_recovered():
     assert render_messages([response.message])[0]["content"] == f"Look:\n{good}{bad}"
 
 
+async def test_a_call_at_the_end_of_the_reasoning_is_recovered():
+    """Recorded: the model forgot to close its reasoning before the call."""
+    deltas, response = await play_fixture("call_in_thinking")
+    [found] = response.message.tool_calls()
+    assert (found.name, found.arguments) == ("read_file", {"path": "shop/pricing.py"})
+    assert response.stop is StopReason.TOOL_USE
+    assert [d.call_id for d in deltas if isinstance(d, ToolCallStarted)] == [found.id]
+    # It is sent back outside the reasoning, which the template drops in later turns.
+    [native] = render_messages([response.message])
+    assert native["thinking"].endswith("Let me read the file to locate that line.")
+    assert native["content"].startswith("<tool_call>\n{") and "tool_calls" not in native
+
+
+async def test_a_call_that_is_only_thought_about_does_not_run():
+    block = '<tool_call>\n{"name": "bash", "arguments": {"command": "rm x"}}\n</tool_call>'
+    for message in (
+        {"thinking": f"I could do {block} but that is wrong.", "content": ""},
+        {"thinking": f"I will not do {block}", "content": "Shall I delete x?"},
+        {"thinking": block.removesuffix("</tool_call>"), "content": ""},
+    ):
+        _, response = await play(replying(lines(message)))
+        assert response.message.tool_calls() == []
+        assert render_messages([response.message])[0]["thinking"] == message["thinking"]
+
+
 async def test_stop_reasons():
     async def stop(reason: str) -> ModelResponse:
         return (await play(replying(lines({"content": "a"}, reason=reason))))[1]

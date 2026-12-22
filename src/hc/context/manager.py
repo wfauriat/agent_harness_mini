@@ -77,7 +77,8 @@ class ContextBudget:
         self._known_reasoning += max(0, response.usage.output_tokens - rest)
 
     def recall(self, events: Sequence[Event]) -> None:
-        """After a resume: take the last measured size that still holds."""
+        """After a resume or an undo: take the last measured size that still holds."""
+        self._known, self._known_tokens, self._known_reasoning = (), 0, 0
         messages = project(events)
         position = {id(message): i for i, message in enumerate(messages)}
         for event in live_events(events):

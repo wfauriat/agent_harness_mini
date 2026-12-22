@@ -1,16 +1,53 @@
 """Command line entry point."""
 
 import argparse
+import asyncio
 import sys
 from contextlib import closing
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from hc.core.errors import HarnessError
+
+if TYPE_CHECKING:
+    from hc.policy.approval import ApprovalPort
+    from hc.runtime.agent import Agent
+    from hc.ui.terminal import Terminal
+
+MODES = ("plan", "default", "accept_edits", "autonomous")  # imports are left to the commands
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="hc")
     commands = parser.add_subparsers(dest="command", required=True)
+
+    shared = argparse.ArgumentParser(add_help=False)
+    shared.add_argument("--profile", default="local", help="from the configuration file")
+    shared.add_argument("--hide-thinking", action="store_true", help="show only that it thinks")
+    shared.add_argument(
+        "--wire", choices=["off", "on", "full"], default="on", help="log of the model traffic"
+    )
+    where = argparse.ArgumentParser(add_help=False)
+    where.add_argument("--workspace", type=Path, default=Path(), help="default: this folder")
+
+    chat = commands.add_parser("chat", parents=[shared, where], help="talk to the agent")
+    chat.add_argument("--mode", choices=MODES, default="default")
+    chat.set_defaults(run=_chat)
+
+    run = commands.add_parser("run", parents=[shared, where], help="one task, without questions")
+    run.add_argument("--mode", choices=MODES, default="plan", help="default: plan, read-only")
+    run.add_argument("task")
+    run.set_defaults(run=_run)
+
+    resume = commands.add_parser("resume", parents=[shared], help="continue a session")
+    resume.add_argument("session", nargs="?", help="default: the latest")
+    resume.add_argument("--mode", choices=MODES, default="default")
+    resume.set_defaults(run=_chat)
+
+    undo = commands.add_parser("undo", help="take back the last turn of a session")
+    undo.add_argument("session")
+    undo.add_argument("--turn", type=int, help="take back this turn and all later ones")
+    undo.set_defaults(run=_undo)
 
     probe = commands.add_parser("probe", help="measure a local model server")
     probe.add_argument("target", choices=["ollama"])
@@ -20,17 +57,121 @@ def main(argv: list[str] | None = None) -> int:
     probe.add_argument("--record", type=Path, help="save raw streams and results here")
     probe.set_defaults(run=_probe)
 
-    undo = commands.add_parser("undo", help="take back the last turn of a session")
-    undo.add_argument("session")
-    undo.add_argument("--turn", type=int, help="take back this turn and all later ones")
-    undo.set_defaults(run=_undo)
-
     args = parser.parse_args(argv)
     try:
         return args.run(args)
     except HarnessError as error:
         print(f"hc: {error}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+def _chat(args: argparse.Namespace) -> int:
+    from hc.session.checkpoints import turns
+    from hc.ui.chat import Chat
+    from hc.ui.keyboard import Keyboard
+    from hc.ui.terminal import Terminal
+
+    keyboard = Keyboard()
+    terminal = Terminal(keyboard=keyboard, hide_thinking=args.hide_thinking)
+    with asyncio.Runner() as runner:
+        agent = _open(args, terminal, approvals=terminal)
+        chat = Chat(runner, agent, terminal, keyboard)
+        try:
+            meta = agent.store.meta
+            terminal.print(f"{meta.model} in {meta.workspace}, {args.mode} mode. /help for help.")
+            if args.command == "resume":
+                count = len(turns(agent.store.events))
+                terminal.print(f"Resuming {meta.title!r}, {count} turns so far.", "dim")
+            _warn(args, terminal)
+            for call in agent.unanswered:
+                terminal.message(f"It is not known how this ended: {call.name} {call.arguments}")
+            for warning in runner.run(agent.prepare()):
+                terminal.message(warning)
+            chat.run()
+        finally:
+            session = chat.agent.store.meta.id
+            runner.run(chat.agent.close())
+        if chat.agent.store.events:
+            terminal.print(f"To go on with this session: hc resume {session}", "dim")
+    return 0
+
+
+def _run(args: argparse.Namespace) -> int:
+    from hc.context.manager import project
+    from hc.runtime.loop import TurnEnd
+    from hc.ui.terminal import Terminal, make_console
+
+    terminal = Terminal(make_console(stderr=True), hide_thinking=args.hide_thinking)
+    with asyncio.Runner() as runner:
+        agent = _open(args, terminal, approvals=None)
+        try:
+            _warn(args, terminal)
+            for warning in runner.run(agent.prepare()):
+                terminal.message(warning)
+            end = runner.run(agent.run(args.task))
+            answer = project(agent.store.events)[-1].text().strip()
+        finally:
+            terminal.close_block()
+            session = agent.store.meta.id
+            runner.run(agent.close())
+    if not sys.stdout.isatty():  # otherwise it is on the screen already
+        print(answer)
+    terminal.print(f"[{end}] To go on with this session: hc resume {session}", "dim")
+    return 0 if end is TurnEnd.ANSWERED else 1
+
+
+def _warn(args: argparse.Namespace, terminal: "Terminal") -> None:
+    if args.mode == "autonomous":
+        terminal.message(
+            "Autonomous mode: edits and routine commands run without asking. Use it on a copy, or "
+            "where everything is committed."
+        )
+
+
+def _open(
+    args: argparse.Namespace, terminal: "Terminal", approvals: "ApprovalPort | None"
+) -> "Agent":
+    from hc.config import load_profile, load_rules, load_sandbox_settings
+    from hc.policy.permissions import Mode
+    from hc.runtime.agent import new_session, open_agent
+    from hc.session.store import DiskStore, latest_session, sessions_folder
+
+    profile = load_profile(args.profile)
+    root = sessions_folder()
+    if args.command == "resume":
+        store = DiskStore.load(root, args.session or latest_session(root))
+    else:
+        store = new_session(root, args.workspace, profile)
+    try:
+        return open_agent(
+            store,
+            profile,
+            Mode(args.mode),
+            terminal,
+            approvals=approvals,
+            rules=load_rules(store.meta.workspace),
+            sandbox=load_sandbox_settings(),
+            wire=args.wire,
+        )
+    except BaseException:
+        store.close()
+        raise
+
+
+def _undo(args: argparse.Namespace) -> int:
+    from hc.session.checkpoints import undo
+    from hc.session.store import DiskStore, sessions_folder
+    from hc.ui.chat import undo_report
+
+    with closing(DiskStore.load(sessions_folder(), args.session)) as store:
+        workspace = store.meta.workspace
+        if not workspace.is_dir():
+            raise HarnessError(f"the workspace {workspace} is not there")
+        done = undo(store, store.blobs, workspace, args.turn)
+    print(f"In {workspace}:\n{undo_report(done)}")
+    return 1 if done.failed else 0
 
 
 def _probe(args: argparse.Namespace) -> int:
@@ -38,39 +179,6 @@ def _probe(args: argparse.Namespace) -> int:
 
     only = set(args.only.upper().split(",")) if args.only else None
     return run_probes(args.host, args.model, only=only, record=args.record)
-
-
-def _undo(args: argparse.Namespace) -> int:
-    from hc.policy.approval import visible
-    from hc.session.checkpoints import undo
-    from hc.session.store import DiskStore, sessions_folder
-
-    with closing(DiskStore.load(sessions_folder(), args.session)) as store:
-        workspace = store.meta.workspace
-        if not workspace.is_dir():
-            raise HarnessError(f"the workspace {workspace} is not there")
-        done = undo(store, store.blobs, workspace, args.turn)
-
-    print(f"Took back {len(done.requests)} turn(s) in {workspace}:")
-    for request in done.requests:
-        print(f"  {visible(' '.join(request.split()))[:100]}")
-    for name in done.restored:
-        print(f"restored  {name}")
-    for name in done.deleted:
-        print(f"deleted   {name}")
-    if not (done.restored or done.deleted or done.failed):
-        print("No file needed to be restored.")
-    for name, copy in done.overwritten:
-        print(f"{name} had been changed since by something else. That version is saved in {copy}")
-    for name, reason in done.failed:
-        print(f"NOT restored: {name}: {reason}")
-    for name in done.empty_folders:
-        print(f"left behind: the empty folder {name}")
-    if done.commands:
-        print("NOT undone: whatever else these commands changed:")
-        for command in done.commands:
-            print("  " + visible(command).replace("\n", "\n  "))
-    return 1 if done.failed else 0
 
 
 if __name__ == "__main__":

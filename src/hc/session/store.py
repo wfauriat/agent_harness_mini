@@ -76,6 +76,14 @@ def sessions_folder() -> Path:
     return Path(data).expanduser() / "hc/sessions"
 
 
+def latest_session(root: Path) -> str:
+    """The one that was used last."""
+    logs = [log for log in root.glob("*/events.jsonl") if (log.parent / "meta.json").is_file()]
+    if not logs:
+        raise SessionError("there are no sessions yet")
+    return max(logs, key=lambda log: log.stat().st_mtime).parent.name
+
+
 class DiskStore(MemoryStore):
     """Holds the session's lock until it is closed, so that there is one writer.
 
@@ -96,6 +104,7 @@ class DiskStore(MemoryStore):
         except (OSError, ValidationError) as error:
             os.close(self._lock)
             raise SessionError(f"session {folder.name} cannot be opened: {error}") from error
+        self._size = 1  # not known to be empty yet
         try:
             self._size = self._read_log()
         except BaseException:
@@ -179,6 +188,12 @@ class DiskStore(MemoryStore):
         _write_meta(self.folder, self.meta)
 
     def close(self) -> None:
+        """A session in which nothing happened is not kept."""
+        if not self._events and not self._size:
+            for name in ("events.jsonl", "meta.json", ".lock"):
+                (self.folder / name).unlink(missing_ok=True)
+            with contextlib.suppress(OSError):  # not empty after all
+                self.folder.rmdir()
         os.close(self._log)
         os.close(self._lock)
 

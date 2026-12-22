@@ -129,7 +129,7 @@ async def test_the_preamble_is_bounded(tmp_path):
     facts = await gather_facts(tmp_path, sandbox)
     await sandbox.close()
     assert len(facts.changed) == 501
-    text = environment_preamble(facts, max_instructions=1000)
+    text = environment_preamble(facts, Mode.PLAN, max_instructions=1000)
     assert "Git: branch trunk, 501 uncommitted changes" in text
     assert "... and 481 more" in text and "... and 461 more" in text
     assert "Use tabs." in text and "[... cut; the rest is in AGENTS.md]" in text
@@ -231,7 +231,7 @@ async def test_the_preamble_says_what_is_there(tmp_path):
     sandbox = LocalSandbox()
     facts = await gather_facts(root, sandbox)
     await sandbox.close()
-    text = environment_preamble(facts)
+    text = environment_preamble(facts, Mode.DEFAULT)
     assert "  shop/ (6 files)\n  tests/ (3 files)\n" in text
     assert "Git: not a repository" in text and f"Working directory: {root}" in text
     assert "Tools: python (pyproject.toml), available: " in text
@@ -363,7 +363,9 @@ async def test_hooks_can_block_amend_and_fail():
         raise RuntimeError("oops")
 
     echo = Echo()
-    h = Harness([tool_call("echo", text="bad"), tool_call("echo", text="ok"), answer("")], [echo])
+    h = Harness(
+        [tool_call("echo", text="bad"), tool_call("echo", text="ok"), answer("done")], [echo]
+    )
     h.executor.hooks.pre.append(block)
     h.executor.hooks.post += [broken, amend]
     await h.loop.run_turn("go", CTX)
@@ -532,7 +534,7 @@ async def test_the_task_list_follows_the_log(tmp_path):
         return tool_call("todo", items=[{"text": "x", "status": status}])
 
     bad = tool_call("todo", items="?")
-    agent = start(tmp_path, [todo("pending"), bad, answer(""), todo("done"), answer("")])
+    agent = start(tmp_path, [todo("pending"), bad, answer("done"), todo("done"), answer("done")])
     await agent.run("go")
     assert current_todo(agent.store.events) == "[ ] x"
     await agent.run("go")
@@ -545,4 +547,4 @@ def test_facts_are_plain_data():
         folder="/w", platform="p", today=date(2026, 1, 2), branch=None, changed=(), layout=(),
         toolchains=(), instructions=None,
     )  # fmt: skip
-    assert "Date: 2026-01-02\nGit: not a repository\n" in environment_preamble(facts)
+    assert "Date: 2026-01-02\nGit: not a repository\n" in environment_preamble(facts, Mode.DEFAULT)

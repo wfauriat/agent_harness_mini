@@ -232,9 +232,18 @@ class PermissionEngine:
         self, prepared: Sequence[Prepared], ctx: ToolContext
     ) -> dict[str, Decision]:
         decisions: dict[str, Decision] = {}
+        may_change = False  # by an earlier call of this round
         for p in prepared:
             assert p.tool is not None and p.args is not None
-            decisions[p.call.id] = self.classify(p.tool, p.args, ctx)
+            decision = self.classify(p.tool, p.args, ctx)
+            if decision.verdict is Verdict.ASK and not may_change:
+                # A question about a call that cannot work would waste the user's attention.
+                if problem := p.tool.problem(p.args, ctx):
+                    decision = Decision(
+                        verdict=Verdict.DENY, rule="it would fail", message_for_model=problem
+                    )
+            decisions[p.call.id] = decision
+            may_change |= bool(p.tool.effect & (Effect.WRITE | Effect.EXECUTE))
         pending = [p for p in prepared if decisions[p.call.id].verdict is Verdict.ASK]
         answers = await self._ask(pending, ctx) if pending else {}
         for p in prepared:

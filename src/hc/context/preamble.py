@@ -9,6 +9,7 @@ from pathlib import Path, PurePath
 from hc.core.types import Frozen
 from hc.policy.approval import visible
 from hc.policy.paths import PathError, confine, is_protected
+from hc.policy.permissions import Mode
 from hc.sandbox.base import Sandbox
 from hc.tools.files import FileError, decode, load
 from hc.tools.walk import IGNORED_DIRS, walk_files
@@ -30,6 +31,14 @@ TOOLCHAINS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "rust": (("Cargo.toml",), ("cargo",)),
     "go": (("go.mod",), ("go",)),
     "make": (("Makefile",), ("make",)),
+}
+
+
+MODES = {
+    Mode.PLAN: "read-only; describe changes instead of making them",
+    Mode.DEFAULT: "the user approves each edit and most commands",
+    Mode.ACCEPT_EDITS: "edits are allowed; the user approves most commands",
+    Mode.AUTONOMOUS: "edits and routine commands are allowed; nobody can approve anything else",
 }
 
 
@@ -61,7 +70,7 @@ async def gather_facts(workspace: Path, sandbox: Sandbox) -> EnvFacts:
     )
 
 
-def environment_preamble(facts: EnvFacts, max_instructions: int = 8000) -> str:
+def environment_preamble(facts: EnvFacts, mode: Mode, max_instructions: int = 8000) -> str:
     """Bounded, whatever the size of the project."""
     if facts.branch is None:
         git = "not a repository"
@@ -77,6 +86,7 @@ def environment_preamble(facts: EnvFacts, max_instructions: int = 8000) -> str:
         "Files:",
         *_listed(facts.layout, MAX_LAYOUT),
         f"Tools: {'; '.join(facts.toolchains) or 'no known project type'}",
+        f"Permissions: {mode} mode: {MODES[mode]}",
         "</environment>",
     ]
     if text := facts.instructions:

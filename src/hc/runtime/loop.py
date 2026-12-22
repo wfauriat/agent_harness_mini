@@ -12,11 +12,13 @@ from hc.context.compaction import Compactor, Preamble
 from hc.context.manager import ContextBudget, project
 from hc.context.notes import NotePolicy, TurnState, current_todo
 from hc.core.errors import ProviderError, ProviderRateLimited
+from hc.core.log import live_events
 from hc.core.types import (
     Checkpoint,
     Compaction,
     Event,
     Frozen,
+    Interruption,
     Message,
     ModelResponse,
     ModelStep,
@@ -25,6 +27,7 @@ from hc.core.types import (
     SystemNote,
     TextPart,
     ToolCall,
+    ToolResult,
     ToolRound,
     Usage,
     UserInput,
@@ -32,12 +35,16 @@ from hc.core.types import (
 )
 from hc.providers.base import Completed, ModelRequest, Provider, Reasoning
 from hc.runtime.runaway import Runaway
-from hc.runtime.sink import EventSink
+from hc.runtime.sink import EventSink, StepReport
 from hc.session.store import SessionStore
 from hc.tools.base import Effect, ToolContext, error_output
-from hc.tools.executor import ToolExecutor, as_result
+from hc.tools.executor import Progress, ToolExecutor, as_result
 
 MAX_RESUMES = 5
+EMPTY_ANSWER = (
+    "Your last answer was empty: it had neither text nor a tool call. Go on with the task, or tell "
+    "the user the result."
+)
 MAX_RATE_LIMIT_WAITS = 5
 
 
@@ -92,7 +99,6 @@ class AgentLoop:
         self.options = options or {}
         self.compact = compact
         self.preamble = preamble  # put before the first request
-        self.notes = NotePolicy()
         self.budget = ContextBudget(
             window=provider.capabilities.context_window,
             reserve=self.limits.max_output_tokens,
@@ -102,21 +108,35 @@ class AgentLoop:
         self.price = price
         self.sleep = sleep
         self.cost_usd = sum(map(price, _usages(store.events)))
-        self.budget.recall(store.events)
+        self.recall()
+        self._turn = self._step = 0
+        self._unfinished: list[str] = []
+
+    def recall(self) -> None:
+        """Rebuild from the log what depends on the conversation, after a resume or an undo."""
+        self.notes = NotePolicy()
+        self.budget.recall(self.store.events)
 
     async def run_turn(self, user_text: str, ctx: ToolContext) -> TurnEnd:
+        """Cancel the task to interrupt the turn: the conversation stays valid."""
+        self._unfinished = []
         try:
             return await self._run_turn(user_text, ctx)
+        except asyncio.CancelledError:
+            self.store.append(Interruption(call_ids=tuple(self._unfinished), reason="user"))
+            raise
         finally:
             self.store.flush_durably(self.cost_usd)
 
     async def _run_turn(self, user_text: str, ctx: ToolContext) -> TurnEnd:
         # Before the request, so that undoing the turn removes the request as well.
+        interrupted = _cut_off(self.store.events)
         self.store.append(Checkpoint(snapshot_id=uuid4().hex))
+        self._turn = sum(isinstance(e, Checkpoint) for e in live_events(self.store.events))
         await self._record_input(user_text)
         started = time.monotonic()
         steps = resumes = 0
-        overflowed = False
+        overflowed = reminded = False
         runaway = Runaway()
         output_cap = self.limits.max_output_tokens
         while True:
@@ -124,7 +144,8 @@ class AgentLoop:
                 await self.sink.note(f"Stopped: {reached.replace('_', ' ')} reached.")
                 return reached
             steps += 1
-            self._append_notes(steps, runaway, ctx)
+            self._step = steps
+            self._append_notes(steps, runaway, ctx, interrupted=interrupted and steps == 1)
             if self.budget.needs_compaction(self._request()) and await self._compact(ctx):
                 self._append_notes(steps, runaway, ctx, compacted=True)
             request = self._request()
@@ -140,8 +161,15 @@ class AgentLoop:
                     if runaway.must_stop:
                         await self.sink.note("Stopped: the model keeps making the same call.")
                         return TurnEnd.RUNAWAY
-                case StopReason.END_TURN:
+                case StopReason.END_TURN if response.message.text().strip():
                     return TurnEnd.ANSWERED
+                case StopReason.END_TURN:
+                    if reminded:
+                        await self.sink.note("The model gave no answer.")
+                        return TurnEnd.STOPPED
+                    reminded = True
+                    note = text_message(Role.SYSTEM, EMPTY_ANSWER)
+                    self.store.append(SystemNote(message=note))
                 case StopReason.MAX_TOKENS if calls:
                     # A truncated call can still parse, as a valid but shortened object.
                     self._answer_unrun(
@@ -204,7 +232,13 @@ class AgentLoop:
         self.store.append(UserInput(message=Message(role=Role.USER, parts=tuple(parts))))
 
     def _append_notes(
-        self, step: int, runaway: Runaway, ctx: ToolContext, *, compacted: bool = False
+        self,
+        step: int,
+        runaway: Runaway,
+        ctx: ToolContext,
+        *,
+        compacted: bool = False,
+        interrupted: bool = False,
     ) -> None:
         state = TurnState(
             changed_files=tuple(ctx.files.changed(ctx.workspace.resolve())),
@@ -213,6 +247,7 @@ class AgentLoop:
             repeated=runaway.repeated,
             failing=runaway.failing,
             compacted=compacted,
+            interrupted=interrupted,
             todo=current_todo(self.store.events) if compacted else None,
         )
         if notes := self.notes.due(state):
@@ -233,19 +268,33 @@ class AgentLoop:
     async def _ask(self, request: ModelRequest) -> ModelResponse:
         """A request on the side: its answer is neither shown nor part of the conversation."""
         response = await self._stream_with_waits(request, shown=False)
-        await self._charge(response.usage)
+        await self._report(response, summary=True)
         return response
 
-    async def _charge(self, usage: Usage) -> None:
-        cost = self.price(usage)
+    async def _report(self, response: ModelResponse, *, summary: bool = False) -> None:
+        cost = self.price(response.usage)
         self.cost_usd += cost
-        await self.sink.usage(usage, cost)
+        await self.sink.step(
+            StepReport(
+                usage=response.usage,
+                cost_usd=cost,
+                stop=response.stop,
+                turn=self._turn,
+                step=self._step,
+                max_steps=self.limits.max_steps,
+                latency_ms=response.latency_ms,
+                ttft_ms=response.ttft_ms,
+                context_tokens=response.usage.prompt_tokens + response.usage.output_tokens,
+                window=self.budget.window,
+                summary=summary,
+            )
+        )
 
     async def _model_step(self, request: ModelRequest) -> ModelResponse:
         response = await self._stream_with_waits(request)
         self.store.append(ModelStep(response=response, model=self.model))
         self.budget.observe(request, response)
-        await self._charge(response.usage)
+        await self._report(response)
         return response
 
     async def _stream_with_waits(
@@ -284,23 +333,56 @@ class AgentLoop:
         return response.model_copy(update={"latency_ms": elapsed_ms(), "ttft_ms": ttft_ms})
 
     async def _tool_round(self, calls: list[ToolCall], runaway: Runaway, ctx: ToolContext) -> None:
+        progress = Progress()
         try:
-            message, durations = await self.executor.run_round(calls, ctx)
-        except BaseException:  # cancellation included: never leave a call without a result
-            self._answer_unrun(calls, "Outcome unknown: the round was cut short.")
+            message, durations = await self.executor.run_round(calls, ctx, progress)
+        except BaseException as error:  # never leave a call without a result
+            by_user = isinstance(error, asyncio.CancelledError)
+            message = self._cut_round(calls, progress, by_user)
+            self._record_round(message, progress.durations_ms, ctx)
             raise
-        seen = ctx.files.take_new()
-        self.store.append(ToolRound(message=message, durations_ms=durations, files_seen=seen))
+        self._record_round(message, durations, ctx)
         for call, result in zip(calls, message.tool_results(), strict=True):
             tool = self.executor.registry.get(call.name)
             writes = tool is not None and bool(tool.effect & Effect.WRITE)
             runaway.record(call, result, writes=writes)
+
+    def _record_round(self, message: Message, durations: dict[str, int], ctx: ToolContext) -> None:
+        seen = ctx.files.take_new()
+        self.store.append(ToolRound(message=message, durations_ms=durations, files_seen=seen))
+
+    def _cut_round(self, calls: list[ToolCall], progress: Progress, by_user: bool) -> Message:
+        """The results that there are, and for the other calls what is known about them."""
+        results: list[ToolResult] = []
+        for position, call in enumerate(calls):
+            if result := progress.results.get(position):
+                results.append(result)
+                continue
+            self._unfinished.append(call.id)
+            if position not in progress.started:
+                text = f"Not run: {'interrupted by the user' if by_user else 'the round failed'}."
+            elif not by_user:
+                text = "Outcome unknown: the round was cut short."
+            else:
+                text = "Interrupted while running; its effects may be partial."
+                tool = self.executor.registry.get(call.name)
+                if tool and tool.effect & Effect.EXECUTE:
+                    text += " The shell was restarted: its directory and variables are lost."
+            results.append(as_result(call, error_output(text)))
+        return Message(role=Role.TOOL, parts=tuple(results))
 
     def _answer_unrun(self, calls: list[ToolCall], reason: str) -> None:
         if calls:
             results = tuple(as_result(call, error_output(reason)) for call in calls)
             message = Message(role=Role.TOOL, parts=results)
             self.store.append(ToolRound(message=message, durations_ms={}))
+
+
+def _cut_off(events: Sequence[Event]) -> bool:
+    """Whether the last turn was interrupted while the model was answering. When a call was
+    interrupted, its result says so already."""
+    last = next((e for e in reversed(live_events(events)) if not isinstance(e, SystemNote)), None)
+    return isinstance(last, Interruption) and not last.call_ids
 
 
 def _usages(events: Sequence[Event]) -> Iterator[Usage]:

@@ -153,7 +153,7 @@ async def test_stream_without_a_response_is_a_provider_error():
 
 async def test_deltas_reach_the_sink_and_timings_are_measured():
     h = Harness(
-        [respond(thought("hmm"), TextPart(text="a\nb"), call("echo", text="x")), answer("")]
+        [respond(thought("hmm"), TextPart(text="a\nb"), call("echo", text="x")), answer("done")]
     )
     await h.loop.run_turn("go", CTX)
     kinds = [type(e) for e in h.sink.streamed[:5]]
@@ -196,3 +196,13 @@ def test_invariants_hold_for_any_sequence_of_stops(turns):
         assert_append_only(h.provider.requests)
 
     asyncio.run(play())
+
+
+async def test_an_empty_answer_is_questioned_once():
+    empty = respond(thought("I should answer."), stop=StopReason.END_TURN)
+    h = Harness([empty, answer("Done.")])
+    assert await h.loop.run_turn("go", CTX) is TurnEnd.ANSWERED
+    assert "Your last answer was empty" in project(h.store.events)[-2].text()
+    h = Harness([empty, tool_call("echo", text="a"), empty])
+    assert await h.loop.run_turn("go", CTX) is TurnEnd.STOPPED
+    assert h.sink.notes == ["The model gave no answer."]

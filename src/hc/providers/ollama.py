@@ -43,6 +43,8 @@ VENDOR = "ollama"
 DEFAULT_HOST = "http://localhost:11434"
 OVERFLOW = "exceeds the context length"
 CALL_TEXT = re.compile(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|$)", re.DOTALL)
+# Complete calls at the very end. One in the middle of the reasoning is only a thought.
+LAST_CALLS = re.compile(r"(?:\s*<tool_call>(?:(?!</?tool_call>).)*</tool_call>)+\s*\Z", re.DOTALL)
 CALL_NAME = re.compile(r'"name"\s*:\s*"([^"]+)"')
 
 
@@ -109,17 +111,39 @@ class OllamaProvider:
             ]
         return body
 
+    async def load(self, model: str) -> float:
+        """Load the model with this window, and return the share of it that is on the GPU."""
+        body = {"model": model, "keep_alive": self.keep_alive, "options": {"num_ctx": self.num_ctx}}
+        async with self._client() as client:
+            try:
+                response = await client.post("/api/generate", json=body)  # no prompt: only loads
+                if response.is_error:
+                    self._error(response, model)
+                running = (await client.get("/api/ps")).json()["models"]
+            except httpx.ConnectError as error:
+                raise self._unreachable() from error
+            except httpx.TransportError as error:
+                raise ProviderError(f"Connection to Ollama lost: {error!r}") from error
+        sizes = [(m["size_vram"], m["size"]) for m in running if model in (m["name"], m["model"])]
+        return sizes[0][0] / sizes[0][1] if sizes and sizes[0][1] else 1.0
+
+    def _client(self) -> httpx.AsyncClient:
+        timeout = httpx.Timeout(300, connect=5)  # loading and prefill can take a while
+        return httpx.AsyncClient(base_url=self.host, timeout=timeout, transport=self.transport)
+
+    def _unreachable(self) -> ProviderUnavailable:
+        return ProviderUnavailable(
+            f"Cannot reach Ollama at {self.host}. Start it with `ollama serve`."
+        )
+
     async def stream(self, req: ModelRequest) -> AsyncIterator[StreamEvent]:
         body = self.request_body(req)
         reply = _Reply(id_prefix=f"call_{len(req.messages)}")
         exchange = self.wire.request(VENDOR, body)
         problem: str | None = "abandoned before it was complete"
-        timeout = httpx.Timeout(300, connect=5)  # loading and prefill can take a while
         try:
             async with (
-                httpx.AsyncClient(
-                    base_url=self.host, timeout=timeout, transport=self.transport
-                ) as client,
+                self._client() as client,
                 client.stream("POST", "/api/chat", json=body) as response,
             ):
                 if response.is_error:
@@ -139,9 +163,7 @@ class OllamaProvider:
             raise
         except httpx.ConnectError as error:
             problem = repr(error)
-            raise ProviderUnavailable(
-                f"Cannot reach Ollama at {self.host}. Start it with `ollama serve`."
-            ) from error
+            raise self._unreachable() from error
         except httpx.TransportError as error:
             problem = repr(error)
             raise ProviderError(f"Connection to Ollama lost: {error!r}") from error
@@ -205,6 +227,11 @@ def render_messages(messages: Sequence[Message]) -> list[dict[str, Any]]:
 def _render_assistant(message: Message) -> dict[str, Any]:
     if message.vendor == VENDOR and message.raw:
         native: dict[str, Any] = dict(message.raw[0])
+        if message.tool_calls() and not native.get("tool_calls") and not native["content"].strip():
+            # The calls were in the reasoning, which the template drops later on.
+            if last := LAST_CALLS.search(native.get("thinking", "")):
+                native["thinking"] = native["thinking"][: last.start()]
+                native["content"] = last[0].strip()
     else:  # another vendor's reasoning is not replayed
         native = {"content": message.text()}
         if calls := message.tool_calls():
@@ -325,9 +352,14 @@ class _Reply:
         )
 
     def _calls_from_text(self) -> list[StreamEvent]:
-        """Calls the server failed to recognise arrive as text in the answer."""
+        """Calls the server failed to recognise arrive as text: in the answer, or at the end of
+        the reasoning if the model forgot to close it."""
         events: list[StreamEvent] = []
-        for text in CALL_TEXT.findall(self.content):
+        source = self.content
+        if not source.strip():
+            last = LAST_CALLS.search(self.thinking)
+            source = last[0] if last else ""
+        for text in CALL_TEXT.findall(source):
             try:
                 data = json.loads(text)
                 call = ToolCall(id=self._new_id(), name=data["name"], arguments=data["arguments"])

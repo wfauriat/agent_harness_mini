@@ -114,6 +114,10 @@ class Tool[In: BaseModel](ABC):
     def output_budget(self, ctx: ToolContext) -> int:
         return min(self.max_output_chars, ctx.max_output_chars)
 
+    def problem(self, args: In, ctx: ToolContext) -> str | None:
+        """Why the call would fail as things are now, if that is known without running it."""
+        return None
+
     def preview(self, args: In, ctx: ToolContext) -> str | None:
         """What the call would change, such as a diff, for the user to approve."""
         return None

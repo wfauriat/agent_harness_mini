@@ -48,6 +48,13 @@ class EditFile(Tool[EditFileArgs]):
         diff = unified_diff(before.decode(), after.decode(), args.path)
         return text_output(f"Edited {args.path}{times}.", display=diff)
 
+    def problem(self, args: EditFileArgs, ctx: ToolContext) -> str | None:
+        try:
+            self._edit(args, ctx)
+        except (PathError, FileError) as error:
+            return str(error)
+        return None
+
     def preview(self, args: EditFileArgs, ctx: ToolContext) -> str:
         try:
             _, before, after, _ = self._edit(args, ctx)

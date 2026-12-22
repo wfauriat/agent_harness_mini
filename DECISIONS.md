@@ -379,3 +379,54 @@ seed 1 differed. One prompt of up to 80 output tokens, without thinking, so not 
 - One bug, with a compaction in the middle of the task. Session with thinking: solved in 5 of 5 completed runs, one more
   hit the time limit. Session without thinking: 1 of 4. Whether the summary was written with thinking made no
   difference (2 of 2 and 3 of 3). Few runs of one task: M8 should measure this properly.
+
+## M7 (22 December 2026)
+
+### Additions and deviations
+
+- **An interruption keeps the results that there are.** In a round of three calls, the first keeps its result, the second
+  gets "Interrupted while running", the third "Not run". Until M6, all three were "outcome unknown".
+- **The model is told when its answer was interrupted**, by a note in the next turn. SPEC Section 9 covers only calls.
+- **The prompt is read outside the event loop**, and each turn runs inside it (`asyncio.Runner`). Python's own handling of
+  Ctrl-C then clears the line at the prompt, and cancels the turn during one. A second Ctrl-C waits until the
+  interrupted turn has written its last results, so that two turns never write at the same time.
+- **Approvals read the keyboard without blocking the loop**, so that Ctrl-C and the timeout work while it asks. What was
+  typed before the question appeared is thrown away: a `y` typed too early is not an answer.
+- **Nobody is asked about a call that cannot work**, such as an edit of a file that was not read. The model gets the
+  error at once. If an earlier call of the round could still change that, the user is asked.
+- **Longer text at an approval denies the call** and goes to the model as feedback. Other input decides nothing.
+- **Everything from the model, files and commands is shown without control characters**, and `rich` markup is off. Raw
+  output could clear the screen, change what an approval seems to say, or write to the clipboard.
+- **`EventSink.step(StepReport)` replaces `usage`** (SPEC Section 4.6), because the footer also needs the stop reason,
+  the counters and the size of the context. `approval_needed` is not needed: the terminal is the `ApprovalPort` itself.
+- **The footer says "incl. cache"** for tokens read, because Ollama counts the whole prompt (M0, P4).
+- **More commands in the chat than specified**: `/mode`, `/think`, `/undo`. A new mode needs a new sandbox, so the shell
+  starts again.
+- **The preamble says which mode the session is in**, so that the model does not find out by being denied.
+- **`hc run` is in `plan` mode by default**, and `hc resume` takes the latest session.
+- **The home directory, or a folder above it, is refused as a workspace.** Started there by mistake, the agent could
+  change everything the user has.
+- **At the start**, the model is loaded, and the user is told if it is not fully on the GPU, if `ruff` is missing, and if
+  the prompt file has changed since the session began.
+- **A session in which nothing was said is not kept.**
+
+### Found by the live test of the terminal
+
+- **Qwen3 sometimes writes its tool call inside its reasoning**, without closing it first. Ollama leaves the call there,
+  so the answer looked empty and the turn ended as if it were done. The adapter recovers complete calls at the very end
+  of the reasoning, if there is nothing else in the answer, and sends them back outside the reasoning. A call in the
+  middle is only a thought. The recording is `tests/fixtures/ollama/call_in_thinking.ndjson`, taken from a `--wire full`
+  log. Earlier live results, such as the success rates of M6, may have suffered from this.
+- **An empty answer is not an answer.** The model is reminded once; after a second one the turn ends as `stopped`, and the
+  user is told. The note's loop takes any answer without a call as final (Section 8.2).
+
+### Not done
+
+- Steering in mid-turn (note, Section 8.5; M1): interrupting and typing the next message does the same.
+- Rendering of Markdown in answers.
+
+### Known limits
+
+- **Python can miss a Ctrl-C** in the instant before its line editor starts to wait. Pressing it again helps.
+- **Long commands show no output** until they end.
+- **The history of the prompt** is not kept between sessions.

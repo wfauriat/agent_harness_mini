@@ -407,7 +407,9 @@ def test_named_secrets_are_removed_but_code_is_not():
 
 
 async def test_secrets_reach_neither_the_log_nor_the_blobs_but_snapshots_are_exact(tmp_path):
-    session = Session(tmp_path, [tool_call("read_file", path="a"), edit("a", "x", "y"), answer("")])
+    session = Session(
+        tmp_path, [tool_call("read_file", path="a"), edit("a", "x", "y"), answer("done")]
+    )
     (session.root / "a").write_text(f"x {TOKEN}\n")
     await session.turn(f"use {TOKEN}")
     shape_output(text_output(f"token {TOKEN}\n" + "x\n" * 4000), 1000, session.store.blobs)
@@ -429,8 +431,13 @@ def _read(path: Path) -> bytes:
 
 
 async def test_undo_keeps_a_copy_of_what_someone_else_changed(tmp_path):
-    script = [write("a", "by the agent"), write("b", "by the agent"), write("c", "x"), answer("")]
-    session = Session(tmp_path, [*script, tool_call("read_file", path="a"), answer("")])
+    script = [
+        write("a", "by the agent"),
+        write("b", "by the agent"),
+        write("c", "x"),
+        answer("done"),
+    ]
+    session = Session(tmp_path, [*script, tool_call("read_file", path="a"), answer("done")])
     await session.turn()
     (session.root / "a").write_text("by the user")
     (session.root / "b").unlink()
@@ -445,7 +452,9 @@ async def test_undo_keeps_a_copy_of_what_someone_else_changed(tmp_path):
 
 
 async def test_undo_brings_back_a_deleted_script(tmp_path):
-    session = Session(tmp_path, [tool_call("read_file", path="s"), edit("s", "1", "2"), answer("")])
+    session = Session(
+        tmp_path, [tool_call("read_file", path="s"), edit("s", "1", "2"), answer("done")]
+    )
     (session.root / "s").write_text("1")
     (session.root / "s").chmod(0o755)
     await session.turn()
@@ -457,7 +466,7 @@ async def test_undo_brings_back_a_deleted_script(tmp_path):
 
 
 async def test_undo_changes_nothing_if_a_snapshot_is_missing(tmp_path):
-    script = [write("a", "1"), answer(""), write("a", "2"), write("b", "2"), answer("")]
+    script = [write("a", "1"), answer("done"), write("a", "2"), write("b", "2"), answer("done")]
     session = Session(tmp_path, script)
     await session.turn()
     await session.turn()

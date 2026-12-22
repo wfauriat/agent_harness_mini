@@ -25,6 +25,7 @@ class TurnState(Frozen):
     max_steps: int = 40
     repeated: str | None = None  # a tool that was called again and again in the same way
     failing: bool = False  # the last calls all failed
+    interrupted: bool = False  # the last answer, before it was complete
     compacted: bool = False  # just now, so the model has lost what it was told
     todo: str | None = None
 
@@ -52,6 +53,8 @@ def _notes(state: TurnState) -> list[Note]:
 
     if state.compacted and state.todo:
         add("todo", f"The task list as it stands:\n{state.todo}")
+    if state.interrupted:
+        add("interrupted", "The user interrupted your last answer before it was complete.")
     if state.changed_files:
         names = ", ".join(state.changed_files[:20])
         more = f" and {len(state.changed_files) - 20} more" if len(state.changed_files) > 20 else ""
