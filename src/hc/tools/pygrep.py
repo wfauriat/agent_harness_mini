@@ -5,10 +5,12 @@ whole harness, because `re` never yields.
 """
 
 import argparse
+import os
 import re
 import sys
 from pathlib import Path
 
+from hc.policy.paths import open_beneath
 from hc.tools.walk import glob_regex, walk_files
 
 MAX_COLUMNS = 500
@@ -29,13 +31,17 @@ def main() -> int:
         return 2
     wanted = glob_regex(args.glob) if args.glob else None
     cwd = Path.cwd().resolve()
+    target = cwd / args.path  # canonical already
+    inside = target.is_relative_to(cwd)  # otherwise it is a saved output
+    root = cwd if inside else target.parent
     found = False
-    for path in [args.path] if args.path.is_file() else walk_files(args.path):
-        name = path.relative_to(cwd).as_posix() if path.is_relative_to(cwd) else str(path)
+    for path in [target] if target.is_file() else walk_files(root, target):
+        name = path.relative_to(cwd).as_posix() if inside else str(path)
         if wanted and not wanted.fullmatch(name):
             continue
         try:
-            data = path.read_bytes()
+            with open(open_beneath(root, path, os.O_RDONLY), "rb") as file:
+                data = file.read()
         except OSError:
             continue
         if b"\0" in data[:8192]:

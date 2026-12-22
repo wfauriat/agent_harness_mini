@@ -2,18 +2,28 @@
 
 import os
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 
 from hc.sandbox.base import ExecResult
-from hc.sandbox.shell import PersistentShell, shell_environment
+from hc.sandbox.shell import BASH, PersistentShell, shell_environment
 
 
 class LocalSandbox:
+    confines = False
+
     def __init__(self) -> None:
         self._scratch = tempfile.TemporaryDirectory(prefix="hc-")
         self._shell = PersistentShell(
-            ["bash", "--noprofile", "--norc"], shell_environment(os.environ), self._scratch.name
+            lambda cwd: BASH, shell_environment(os.environ), self._scratch.name
         )
+
+    @property
+    def directory(self) -> Path | None:
+        return self._shell.directory
+
+    def one_off(self, argv: Sequence[str], *, workspace: Path) -> list[str]:
+        return list(argv)
 
     async def exec(self, command: str, *, cwd: Path, timeout_s: float) -> ExecResult:
         return await self._shell.exec(command, cwd=cwd, timeout_s=timeout_s)

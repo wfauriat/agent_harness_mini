@@ -108,6 +108,10 @@ class Tool[In: BaseModel](ABC):
     def output_budget(self, ctx: ToolContext) -> int:
         return min(self.max_output_chars, ctx.max_output_chars)
 
+    def preview(self, args: In, ctx: ToolContext) -> str | None:
+        """What the call would change, such as a diff, for the user to approve."""
+        return None
+
     @abstractmethod
     async def run(self, args: In, ctx: ToolContext) -> ToolOutput: ...
 

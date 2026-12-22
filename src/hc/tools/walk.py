@@ -5,25 +5,44 @@ import re
 from collections.abc import Iterator
 from pathlib import Path, PurePath
 
-from hc.policy.paths import is_protected
+from hc.policy.paths import FOLDER, is_protected, open_beneath
 
 IGNORED_DIRS = {".git", "node_modules", "__pycache__", ".venv"}
 
 
-def walk_files(root: Path) -> Iterator[Path]:
-    """Regular files in a stable order, without ignored or protected ones or symlinks."""
+def walk_files(root: Path, start: Path | None = None) -> Iterator[Path]:
+    """Regular files under `start`, which `confine` returned, or under the whole workspace.
+
+    In a stable order, without ignored or protected files, and without following links.
+    """
+    root = root.resolve()
+    start = start or root
     try:
-        entries = sorted(os.scandir(root.resolve()), key=lambda entry: entry.name)
+        folder = open_beneath(root, start, FOLDER)
     except OSError:
         return  # unreadable, or deleted meanwhile
-    for entry in entries:
-        if is_protected(PurePath(entry.name)):
-            continue
-        if entry.is_dir(follow_symlinks=False):
-            if entry.name not in IGNORED_DIRS:
-                yield from walk_files(Path(entry.path))
-        elif entry.is_file(follow_symlinks=False):
-            yield Path(entry.path)
+    yield from _walk(folder, start)
+
+
+def _walk(folder: int, path: Path) -> Iterator[Path]:
+    try:
+        with os.scandir(folder) as listing:
+            entries = sorted(listing, key=lambda entry: entry.name)
+        for entry in entries:
+            if is_protected(PurePath(entry.name)):
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                if entry.name in IGNORED_DIRS:
+                    continue
+                try:
+                    inner = os.open(entry.name, FOLDER | os.O_NOFOLLOW, dir_fd=folder)
+                except OSError:
+                    continue
+                yield from _walk(inner, path / entry.name)
+            elif entry.is_file(follow_symlinks=False):
+                yield path / entry.name
+    finally:
+        os.close(folder)
 
 
 def glob_regex(pattern: str) -> re.Pattern[str]:

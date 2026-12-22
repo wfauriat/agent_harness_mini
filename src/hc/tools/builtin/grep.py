@@ -47,9 +47,14 @@ class Grep(Tool[GrepArgs]):
             return error_output(str(error))
         if not path.exists():
             return error_output(f"{args.path} does not exist")
-        target = path.relative_to(root) if path.is_relative_to(root) else path
+        inside = path.is_relative_to(root)
+        target = path.relative_to(root) if inside else path
         rg = shutil.which("rg")
-        argv = _ripgrep(rg, args, target) if rg else _fallback(args, target)
+        if rg and inside:
+            # Confined, because rg could follow a link that was swapped in while it searched.
+            argv = ctx.sandbox.one_off(_ripgrep(rg, args, target), workspace=root)
+        else:
+            argv = _fallback(args, target)
         process = await asyncio.create_subprocess_exec(
             *argv,
             cwd=root,

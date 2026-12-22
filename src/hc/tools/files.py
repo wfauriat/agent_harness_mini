@@ -2,9 +2,11 @@
 
 import difflib
 import hashlib
+import os
+import stat
 from pathlib import Path
 
-from hc.policy.paths import confine
+from hc.policy.paths import confine, open_beneath
 from hc.session.blobs import BlobStore
 
 MAX_FILE_BYTES = 10_000_000
@@ -14,6 +16,10 @@ class FileError(ValueError):
     """The message is written for the model."""
 
 
+class MissingFile(FileError):
+    pass
+
+
 class FileTracker:
     """The version of each file the model last saw, or wrote."""
 
@@ -21,7 +27,7 @@ class FileTracker:
         self.seen: dict[Path, tuple[str, float]] = {}  # content hash and mtime
 
     def mark(self, path: Path, data: bytes) -> None:
-        self.seen[path] = (hashlib.sha256(data).hexdigest(), path.stat().st_mtime)
+        self.seen[path] = (hashlib.sha256(data).hexdigest(), path.lstat().st_mtime)
 
     def problem(self, path: Path, data: bytes) -> str | None:
         """Why the model may not write over `data`, if it may not."""
@@ -41,15 +47,42 @@ def readable_path(root: Path, blobs: BlobStore, user_path: str) -> Path:
 
 
 def load(root: Path, path: Path, name: str) -> bytes:
-    if path.is_dir():
-        raise FileError(f"{name} is a directory; use list_files to see what is in it")
-    if not path.exists():
-        raise FileError(f"{name} does not exist{_suggestion(root, path)}")
-    if not path.is_file():
-        raise FileError(f"{name} is not a regular file")
-    if path.stat().st_size > MAX_FILE_BYTES:
-        raise FileError(f"{name} is larger than {MAX_FILE_BYTES:,} bytes; search it with grep")
-    return path.read_bytes()
+    """The content of a path that `readable_path` or `confine` returned."""
+    root = root.resolve()
+    if not path.is_relative_to(root):  # a saved output
+        root = path.parent
+    try:
+        descriptor = open_beneath(root, path, os.O_RDONLY)
+    except (FileNotFoundError, NotADirectoryError):
+        raise MissingFile(f"{name} does not exist{_suggestion(root, path)}") from None
+    except OSError as error:
+        raise FileError(f"{name} cannot be opened: {error.strerror}") from None
+    if problem := _unreadable(os.fstat(descriptor)):
+        os.close(descriptor)
+        raise FileError(f"{name} is {problem}")
+    with open(descriptor, "rb") as file:
+        return file.read()
+
+
+def _unreadable(info: os.stat_result) -> str | None:
+    if stat.S_ISDIR(info.st_mode):
+        return "a directory; use list_files to see what is in it"
+    if not stat.S_ISREG(info.st_mode):
+        return "not a regular file"
+    if info.st_size > MAX_FILE_BYTES:
+        return f"larger than {MAX_FILE_BYTES:,} bytes; search it with grep"
+    return None
+
+
+def save(root: Path, path: Path, data: bytes, name: str, *, new: bool) -> None:
+    """Write a path that `confine` returned. A new file must not exist by now."""
+    flags = os.O_WRONLY | (os.O_CREAT | os.O_EXCL if new else os.O_TRUNC)
+    try:
+        descriptor = open_beneath(root.resolve(), path, flags, create_folders=new)
+    except OSError as error:
+        raise FileError(f"{name} cannot be written: {error.strerror}") from None
+    with open(descriptor, "wb") as file:
+        file.write(data)
 
 
 def decode(data: bytes, name: str) -> str:
@@ -64,8 +97,8 @@ def decode(data: bytes, name: str) -> str:
 def _suggestion(root: Path, path: Path) -> str:
     from hc.tools.walk import walk_files
 
-    files = [f.relative_to(root.resolve()).as_posix() for f in walk_files(root)]
+    files = [f.relative_to(root).as_posix() for f in walk_files(root)]
     same_name = [f for f in files if Path(f).name == path.name]
-    wanted = path.relative_to(root.resolve()).as_posix() if path.is_relative_to(root) else path.name
+    wanted = path.relative_to(root).as_posix()
     near = same_name[:3] or difflib.get_close_matches(wanted, files, n=3)
     return f"; did you mean {' or '.join(near)}?" if near else ""

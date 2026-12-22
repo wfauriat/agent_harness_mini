@@ -40,7 +40,7 @@ class ListFiles(Tool[ListFilesArgs]):
             # The pattern may be meant relative to the folder or to the workspace.
             found = [
                 p
-                for p in walk_files(folder)
+                for p in walk_files(root, folder)
                 if regex.fullmatch(p.relative_to(folder).as_posix())
                 or regex.fullmatch(p.relative_to(root).as_posix())
             ]

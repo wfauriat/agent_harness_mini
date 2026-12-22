@@ -8,6 +8,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict
 
 from hc.core.types import Message, ModelResponse, ToolCall, Usage
+from hc.policy.approval import ApprovalRequest, ApprovalResponse
 from hc.policy.permissions import Decision, Verdict
 from hc.providers.base import ModelRequest, StreamEvent
 from hc.providers.scripted import ScriptedProvider
@@ -29,6 +30,16 @@ class FakeCheckpoints:
 
 
 class NoSandbox:
+    """Counts as confined, so that permissions are decided as they are in practice."""
+
+    confines = True
+
+    def __init__(self) -> None:
+        self.directory: Path | None = None
+
+    def one_off(self, argv: Sequence[str], *, workspace: Path) -> list[str]:
+        return list(argv)
+
     async def exec(self, command: str, *, cwd: Path, timeout_s: float) -> ExecResult:
         raise AssertionError("this test should not run commands")
 
@@ -93,6 +104,26 @@ class AllowAllPolicy:
         self, prepared: Sequence[Prepared], ctx: ToolContext
     ) -> dict[str, Decision]:
         return {p.call.id: Decision(verdict=Verdict.ALLOW) for p in prepared}
+
+
+class ScriptedApprovals:
+    """Gives its answers in order, over all rounds. The answer None never comes."""
+
+    def __init__(self, answers: Iterable[ApprovalResponse | str | None] = ()) -> None:
+        self.answers = list(answers)
+        self.asked: list[list[ApprovalRequest]] = []
+
+    async def request(self, requests: list[ApprovalRequest]) -> dict[str, ApprovalResponse]:
+        self.asked.append(requests)
+        given = {}
+        for request in requests:
+            answer = self.answers.pop(0)
+            if answer is None:
+                await asyncio.Event().wait()
+            if isinstance(answer, str):
+                answer = ApprovalResponse.model_validate({"choice": answer})
+            given[request.call_id] = answer
+        return given
 
 
 class RecordingSink:

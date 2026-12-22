@@ -10,13 +10,14 @@ import os
 import re
 import shlex
 import signal
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from fnmatch import fnmatch
 from pathlib import Path
 from uuid import uuid4
 
 from hc.sandbox.base import ExecResult, SandboxError
 
+BASH = ("bash", "--noprofile", "--norc")
 KEEP_BYTES = 5_000_000  # kept from each end of an output, to bound memory
 BACKGROUND_READ_S = 10.0
 SECRET_NAMES = ("*KEY*", "*TOKEN*", "*SECRET*", "*PASSWORD*", "*CREDENTIAL*", "ANTHROPIC_*")
@@ -81,14 +82,20 @@ class PersistentShell:
     """One bash process, restarted when a command ends or outlives it."""
 
     def __init__(
-        self, argv: Sequence[str], env: Mapping[str, str], scratch: str, *, own_pids: bool = False
+        self,
+        argv: Callable[[Path], Sequence[str]],
+        env: Mapping[str, str],
+        scratch: str,
+        *,
+        own_pids: bool = False,
     ) -> None:
-        self.argv = argv
+        self.argv = argv  # called with the starting directory each time a shell starts
         self.env = env
         self.scratch = scratch  # a directory, as seen by the shell, for background output
         self.own_pids = own_pids  # the shell has a process namespace, which dies with it
+        self.directory: Path | None = None  # after the last command
         self._process: asyncio.subprocess.Process | None = None
-        self._output = asyncio.StreamReader()
+        self._output: asyncio.StreamReader | None = None
         self._output_pipe: asyncio.ReadTransport | None = None
         self._lock = asyncio.Lock()
         self._read_up_to: dict[str, int] = {}  # by background handle
@@ -127,7 +134,7 @@ class PersistentShell:
         read_end, write_end = os.pipe()
         try:
             self._process = await asyncio.create_subprocess_exec(
-                *self.argv,
+                *self.argv(cwd),
                 cwd=cwd,
                 env=dict(self.env),
                 stdin=asyncio.subprocess.PIPE,
@@ -150,33 +157,38 @@ class PersistentShell:
         self, process: asyncio.subprocess.Process, command: str, capture: _Capture
     ) -> int | None:
         """The exit code, or None if the shell ended."""
-        assert process.stdin
+        assert process.stdin and self._output
         sentinel = f"__hc_{uuid4().hex}"
         # As an argument of eval, an unclosed quote or heredoc cannot swallow the sentinel.
-        script = f"eval {shlex.quote(command)} </dev/null\nprintf '\\n%s %s\\n' {sentinel} \"$?\"\n"
+        script = (
+            f"eval {shlex.quote(command)} </dev/null\n"
+            f'printf \'\\n%s %s %s\\n\' {sentinel} "$?" "$(builtin pwd -P 2>/dev/null)"\n'
+        )
         with contextlib.suppress(BrokenPipeError, ConnectionResetError):
             process.stdin.write(script.encode())
             await process.stdin.drain()
 
         marker = f"\n{sentinel} ".encode()
-        end = re.compile(re.escape(marker) + rb"(\d+)\n")
+        end = re.compile(re.escape(marker) + rb"(\d+) ([^\n]*)\n")
         pending = bytearray()  # may hold the start of the marker
         try:
             while chunk := await self._output.read(65536):
                 pending += chunk
                 if match := end.search(pending):
+                    self.directory = Path(os.fsdecode(match[2])) if match[2] else None
                     code = int(match[1])
                     del pending[match.start() :]
                     return code
-                keep = len(marker) + 8
-                capture.add(pending[:-keep])
-                del pending[:-keep]
+                if marker not in pending:  # else the rest of its line is on the way
+                    capture.add(pending[: -len(marker)])
+                    del pending[: -len(marker)]
             return None
         finally:  # also on a timeout, when the last output matters most
             capture.add(pending)
 
     async def _stop(self) -> None:
         process, self._process = self._process, None
+        self.directory = None
         if process is None:
             return
         with contextlib.suppress(ProcessLookupError):

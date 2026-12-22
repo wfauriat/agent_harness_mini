@@ -197,3 +197,72 @@ seed 1 differed. One prompt of up to 80 output tokens, without thinking, so not 
 - All eight tool definitions cost about 960 tokens. Ollama drops defaults and limits from the schemas, so the
   descriptions state them.
 - It lost several searches to upper and lower case, so an empty result now suggests `ignore_case`.
+
+## M4 (22 December 2026)
+
+### Decided with the user
+
+- **File tools never follow a link out of the workspace.** `open_beneath` opens each folder relative to the one
+  before it, without following links, so nothing can be swapped in between the check and the use. This closes the
+  race that M3 left open. In a test with a process swapping links all the time, the old way leaked an outside file
+  in 14% of reads; the new code never did, in 35,898 tool calls. `rg`, which cannot open files this way, runs in a
+  sandbox of its own.
+- **Protected files are hidden from the shell.** Otherwise `cat .env` would run without asking.
+- **`.git` is read-only in the sandbox**, because the user's own git would run a hook planted there. The agent
+  cannot commit, or even `git add`.
+- **`[sandbox] read_only`** lists more folders that commands may read. The sandbox of SPEC Section 7 hides the home
+  directory, and with it `pytest` and `ruff` on this machine.
+
+### Additions and deviations
+
+- **Ubuntu 24.04 blocks `bwrap`** until an AppArmor profile is installed (README). SPEC Section 2 checked only that
+  the program is there. The harness tests the sandbox at the start and refuses **every** mode if it fails, not only
+  `autonomous`; the unconfined shell has to be configured (`kind = "local"`).
+- **No `shlex`.** SPEC Section 7 splits commands with it, but it drops newlines (`git status` and `rm x` on two lines
+  look like one command) and does not know comments, which can hide a whole line. `bash_analysis.py` has its own
+  scanner, compared with real bash on 60,000 random commands. The two mismatches left are commands with a quoted
+  name like `\x=`, which end up as a question.
+- **`>&word` is opaque.** The comparison showed that bash expands the word twice, so `>&'$(rm x)'` runs `rm` although
+  it is quoted.
+- **Opaque commands** cannot be allowed by any rule, only by the user. Deny rules still look at the parts that could
+  be read. Loops, `if`, subshells and heredocs are opaque too.
+- **Options that write files** (`git diff --output`, `ruff check --fix`) are not covered by the default prefixes.
+  The defaults hold only in a sandbox that confines.
+- **`autonomous` allows edits in the workspace**, like `accept_edits`; the note leaves this open. Commands need a
+  rule or a default prefix.
+- **`plan` denies every write, whatever the rules allow**, and its sandbox has a read-only workspace, so that `pytest`
+  cannot change it either.
+- **Ask rules win over allow rules**, and a session grant wins over an ask rule, or the user would be asked again.
+- **Session grants are exact**: the same command in the same directory, or the same tool on the same file. The note
+  suggests a prefix (`npm test*`), but a prefix of `rm -rf build` also allows `rm -rf build src`. To restore grants
+  on resume (M5), the log must also hold the directory.
+- **A path that `confine` refuses is denied, not asked**, since the tool would refuse it after the approval as well.
+  Only a shell command that writes outside the workspace is asked about.
+- **Approval requests** show the diff that will be applied, or the command and the directory the shell is in, with
+  control and invisible characters spelled out: they could hide part of a command. They also say what a session
+  grant would cover.
+- **`Sandbox` has three more members**: `confines`, `directory` and `one_off`, which runs a single program confined
+  (`rg` now, `ruff` in M6).
+- **`.hc.toml` is protected**, or the agent could remove a deny rule for the next session.
+
+### Deferred
+
+- The terminal side of `ApprovalPort` and `EventSink.approval_needed`: M7, as SPEC Section 17.3 has it.
+- Hooks: M6, with the diagnostics that need them.
+
+### Known limits
+
+- **`pytest` runs whatever is in the workspace** without asking, including code the agent has just written. Only the
+  sandbox limits it.
+- **Protected files are found when the shell starts.** A `.env` created later is visible to commands. In a workspace
+  without `.git`, a command could create one.
+- **Deny rules on paths** do not hide a file from `cat`, `grep` or `list_files`. A redirection is judged from the
+  directory the shell is in when the round starts, so after a `cd` in the same round the rule can miss it.
+- **After a foreground timeout, background commands are gone too**: they share the sandbox that is killed.
+- **No limits on memory, processes or disk space** in the sandbox.
+
+### Live observations (`qwen3:8b`, `autonomous` mode, sandboxed shell, copy of the toy repository)
+
+- It ran `pytest`, fixed both bugs without touching the tests, and ran `pytest` again, in 8 tool calls. Default
+  prefixes and the mode allowed every call; nothing was denied. With the file tools only, the pricing bug took 3 calls.
+- Twice it tried to edit a file it had not read. The error message was enough for it to read the file and try again.
