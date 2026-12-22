@@ -8,6 +8,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from hc.core.errors import HarnessError
 from hc.core.types import Message, Role, ToolCall, ToolResult
 from hc.policy.permissions import Decision, PermissionPolicy
 from hc.runtime.sink import EventSink
@@ -19,6 +20,7 @@ from hc.tools.base import (
     error_output,
     validate_call,
 )
+from hc.tools.shaping import shape_output
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,8 +117,12 @@ class ToolExecutor:
         deadline = asyncio.timeout(p.tool.timeout_s)
         try:
             async with deadline:
-                return await p.tool.run(p.args, ctx)
+                out = await p.tool.run(p.args, ctx)
+        except HarnessError as error:  # its message is meant to be read
+            out = error_output(f"{p.tool.name} failed: {error}")
         except Exception as error:  # a failing tool is a result; cancellation still propagates
             if deadline.expired():
-                return error_output(f"{p.tool.name} timed out after {p.tool.timeout_s:g} s.")
-            return error_output(f"{p.tool.name} failed: {type(error).__name__}: {error}")
+                out = error_output(f"{p.tool.name} timed out after {p.tool.timeout_s:g} s.")
+            else:
+                out = error_output(f"{p.tool.name} failed: {type(error).__name__}: {error}")
+        return shape_output(out, p.tool.output_budget(ctx), ctx.blobs)

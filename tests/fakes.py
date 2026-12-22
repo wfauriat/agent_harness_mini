@@ -12,11 +12,51 @@ from hc.policy.permissions import Decision, Verdict
 from hc.providers.base import ModelRequest, StreamEvent
 from hc.providers.scripted import ScriptedProvider
 from hc.runtime.loop import AgentLoop
+from hc.sandbox.base import ExecResult, Sandbox
+from hc.session.blobs import BlobStore
 from hc.session.store import MemoryStore
 from hc.tools.base import Effect, Tool, ToolContext, ToolOutput, ToolRegistry, text_output
 from hc.tools.executor import Prepared, ToolExecutor
+from hc.tools.files import FileTracker
 
-CTX = ToolContext(workspace=Path("/nonexistent"), session_id="test")
+
+class FakeCheckpoints:
+    def __init__(self) -> None:
+        self.taken: list[tuple[Path, bytes | None]] = []
+
+    def snapshot(self, path: Path, before: bytes | None) -> None:
+        self.taken.append((path, before))
+
+
+class NoSandbox:
+    async def exec(self, command: str, *, cwd: Path, timeout_s: float) -> ExecResult:
+        raise AssertionError("this test should not run commands")
+
+    async def start_background(self, command: str, *, cwd: Path) -> str:
+        raise AssertionError("this test should not run commands")
+
+    async def read_background(self, handle: str) -> ExecResult:
+        raise AssertionError("this test should not run commands")
+
+    async def close(self) -> None:
+        pass
+
+
+def make_context(
+    workspace: Path, blobs: Path | None = None, sandbox: Sandbox | None = None, **options: Any
+) -> ToolContext:
+    return ToolContext(
+        workspace=workspace,
+        session_id="test",
+        sandbox=sandbox or NoSandbox(),
+        files=FileTracker(),
+        checkpoints=FakeCheckpoints(),
+        blobs=BlobStore(blobs or workspace / "unused-blobs"),
+        **options,
+    )
+
+
+CTX = make_context(Path("/nonexistent"))
 
 
 class EchoArgs(BaseModel):

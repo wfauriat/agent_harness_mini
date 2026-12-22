@@ -1,6 +1,8 @@
 """The tool interface, the registry and argument validation."""
 
+import difflib
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from enum import Flag, auto
 from pathlib import Path
 from typing import Any
@@ -9,6 +11,10 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from hc.core.types import Frozen, TextPart, ToolCall
 from hc.providers.base import ToolSpec
+from hc.sandbox.base import Sandbox
+from hc.session.blobs import BlobStore
+from hc.session.checkpoints import Checkpoints
+from hc.tools.files import FileTracker
 
 
 class Effect(Flag):
@@ -22,13 +28,23 @@ class Effect(Flag):
     INTERACT = auto()
 
 
-class ToolContext(Frozen):
-    """What a tool may use. Later milestones add the sandbox, read tracker and so on."""
-
-    model_config = ConfigDict(arbitrary_types_allowed=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ToolContext:
+    """What a tool may use. M6 adds the diagnostics service."""
 
     workspace: Path
     session_id: str
+    sandbox: Sandbox
+    files: FileTracker
+    checkpoints: Checkpoints
+    blobs: BlobStore
+    max_output_chars: int = 30_000  # lowered for models with a small context window
+
+
+class Args(BaseModel):
+    """Base class for tool arguments: an unknown field is an error, not a silent surprise."""
+
+    model_config = ConfigDict(extra="forbid")
 
 
 class ToolOutput(Frozen):
@@ -37,12 +53,40 @@ class ToolOutput(Frozen):
     display: str | None = None  # richer rendering for the interface, such as a diff
 
 
-def text_output(text: str) -> ToolOutput:
-    return ToolOutput(content=(TextPart(text=text),))
+def text_output(text: str, display: str | None = None) -> ToolOutput:
+    return ToolOutput(content=(TextPart(text=text),), display=display)
 
 
 def error_output(text: str) -> ToolOutput:
     return ToolOutput(content=(TextPart(text=text),), is_error=True)
+
+
+def unified_diff(before: str, after: str, name: str) -> str:
+    lines = difflib.unified_diff(
+        before.splitlines(), after.splitlines(), f"a/{name}", f"b/{name}", lineterm=""
+    )
+    return "\n".join(lines)
+
+
+def simple_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Without `$ref`s, which some servers drop, and without pydantic's generated titles."""
+    definitions = schema.get("$defs", {})
+
+    def simplify(node: Any, is_properties: bool = False) -> Any:
+        if isinstance(node, list):
+            return [simplify(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        if "$ref" in node:
+            target = definitions[node["$ref"].rsplit("/", 1)[-1]]
+            return simplify(target | {k: v for k, v in node.items() if k != "$ref"})
+        return {
+            key: simplify(value, key == "properties" and not is_properties)
+            for key, value in node.items()
+            if is_properties or key not in ("title", "$defs")
+        }
+
+    return simplify(schema)
 
 
 class Tool[In: BaseModel](ABC):
@@ -58,8 +102,11 @@ class Tool[In: BaseModel](ABC):
         return ToolSpec(
             name=self.name,
             description=self.description,
-            input_schema=self.input_model.model_json_schema(),
+            input_schema=simple_schema(self.input_model.model_json_schema()),
         )
+
+    def output_budget(self, ctx: ToolContext) -> int:
+        return min(self.max_output_chars, ctx.max_output_chars)
 
     @abstractmethod
     async def run(self, args: In, ctx: ToolContext) -> ToolOutput: ...

@@ -145,3 +145,55 @@ seed 1 differed. One prompt of up to 80 output tokens, without thinking, so not 
 - **The wire log** (Section 11) has no milestone in the specification. Planned for M5, with the session
   directory, since `hc inspect` in M8 reads it.
 - **The warning when the model is not fully on the GPU** comes with the command line in M7.
+
+## M3 (22 December 2026)
+
+### Additions and deviations
+
+- **`confine` is built now**, not in M4, because every file tool needs it. M4 adds the Hypothesis test.
+- **Protected files match at any depth**, by path component. The note's patterns miss a `key.pem` in the
+  workspace root and a `.env` in a subfolder. Private keys are `id_rsa*`, `id_dsa*`, `id_ecdsa*` and
+  `id_ed25519*`: the specified `id_*` would also hide ordinary files such as `id_generator.py`.
+- **The model can read saved outputs.** They lie outside the workspace, so `read_file` and `grep` accept paths
+  directly inside this session's blob folder. The marker of Section 4.4 would otherwise name a file that
+  `confine` refuses. From M4 on, the sandboxed shell will not see that folder.
+- **`read_file` counts from line 1**, like the numbers it prints (the note: 0). It stops at its budget and names
+  the next offset, since a gap in the middle of a file is easy to miss.
+- **`ToolContext.max_output_chars`** lowers every tool's cap. The default of 30,000 characters is about 10,000
+  tokens, most of the local model's window. The command line will set it from the profile.
+- **`edit_file` keeps line endings.** `read_text` and `write_text`, as in the note, would turn CRLF into LF
+  throughout the file.
+- **Search runs in its own process** in both variants. A runaway regular expression never yields in Python, so it
+  would freeze the harness and its timeout. Neither variant applies `.gitignore`, so that results do not depend
+  on whether `rg` is installed. `rg` is not installed here (it is a shell function); its variant was tested once
+  through that function, and its unit test is skipped without `rg`.
+- **A failed command (nonzero exit code) is an error result.** A shell that restarts says that its state is lost.
+- **`ExecResult`** also has `timed_out` and `state_lost`. A background handle is a process id, so the model can
+  stop the command with `kill`.
+- **`bash_output` is a separate tool**, so there are eight. `todo` keeps no state: the list is the last successful
+  `todo` call in the log.
+- **Tool schemas are flattened**: no `$ref`s and no generated titles.
+
+### The shell protocol
+
+- **Commands are passed through `eval`** with quoting. Written plainly, as the note describes, an unclosed quote
+  swallows the sentinel and the shell hangs until the timeout.
+- **The output pipe is our own.** With asyncio's, `process.wait()` never returned after a command was killed in a
+  flood of output.
+- **At most 10 MB of an output is kept**, head and tail, so `yes` cannot fill the memory.
+- **Known limits.** Waiting for input is recognised by heuristics (`read` in the command, or known error messages).
+  `exec >file` in the persistent shell hides the sentinel, so that command ends by timeout.
+
+### Known risks until M4
+
+- **`LocalSandbox` confines nothing** except that secrets are removed from its environment.
+- **Symlink race.** `confine` checks a path and the tool opens it a moment later. A background command could swap
+  in a symlink in between. The sandbox limits what such a command can reach, but the file tools run outside it, so
+  a link could still lead them out of the workspace. M4 must decide whether to accept or close this.
+
+### Live observations (`qwen3:8b`, file tools only, copy of the toy repository)
+
+- It found and fixed the pricing bug in 11 tool calls and 77 s, with no malformed call or edit.
+- All eight tool definitions cost about 960 tokens. Ollama drops defaults and limits from the schemas, so the
+  descriptions state them.
+- It lost several searches to upper and lower case, so an empty result now suggests `ignore_case`.
