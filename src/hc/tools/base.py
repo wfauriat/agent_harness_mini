@@ -54,11 +54,16 @@ class ToolOutput(Frozen):
 
 
 def text_output(text: str, display: str | None = None) -> ToolOutput:
-    return ToolOutput(content=(TextPart(text=text),), display=display)
+    return ToolOutput(content=(_part(text),), display=display)
 
 
 def error_output(text: str) -> ToolOutput:
-    return ToolOutput(content=(TextPart(text=text),), is_error=True)
+    return ToolOutput(content=(_part(text),), is_error=True)
+
+
+def _part(text: str) -> TextPart:
+    """File names that are not UTF-8 hold characters that no request can carry."""
+    return TextPart(text=text.encode(errors="replace").decode())
 
 
 def unified_diff(before: str, after: str, name: str) -> str:

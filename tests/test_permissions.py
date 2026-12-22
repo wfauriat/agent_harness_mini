@@ -247,7 +247,7 @@ async def test_decisions_are_logged_before_the_calls_run(tmp_path):
     harness = Harness(script, tools=[Peek()], policy=engine)
     engine.record = harness.store.append
     await harness.loop.run_turn("go", make_context(tmp_path))
-    assert seen == ["user_input", "model_step", "permission"]
+    assert seen == ["checkpoint", "user_input", "model_step", "permission"]
     assert_every_call_answered(project(harness.store.events))
 
 

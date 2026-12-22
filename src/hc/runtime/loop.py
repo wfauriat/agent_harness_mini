@@ -6,10 +6,12 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from enum import StrEnum
 from typing import Any
+from uuid import uuid4
 
 from hc.context.manager import ContextBudget, project
 from hc.core.errors import ProviderError, ProviderRateLimited
 from hc.core.types import (
+    Checkpoint,
     Compaction,
     Event,
     Frozen,
@@ -94,14 +96,17 @@ class AgentLoop:
         self.cost_usd = sum(
             price(e.response.usage) for e in store.events if isinstance(e, ModelStep)
         )
+        self.budget.recall(store.events)
 
     async def run_turn(self, user_text: str, ctx: ToolContext) -> TurnEnd:
         try:
             return await self._run_turn(user_text, ctx)
         finally:
-            self.store.flush_durably()
+            self.store.flush_durably(self.cost_usd)
 
     async def _run_turn(self, user_text: str, ctx: ToolContext) -> TurnEnd:
+        # Before the request, so that undoing the turn removes the request as well.
+        self.store.append(Checkpoint(snapshot_id=uuid4().hex))
         self.store.append(UserInput(message=text_message(Role.USER, user_text)))
         started = time.monotonic()
         steps = resumes = 0
@@ -239,7 +244,8 @@ class AgentLoop:
         except BaseException:  # cancellation included: never leave a call without a result
             self._answer_unrun(calls, "Outcome unknown: the round was cut short.")
             raise
-        self.store.append(ToolRound(message=message, durations_ms=durations))
+        seen = ctx.files.take_new()
+        self.store.append(ToolRound(message=message, durations_ms=durations, files_seen=seen))
 
     def _answer_unrun(self, calls: list[ToolCall], reason: str) -> None:
         if calls:

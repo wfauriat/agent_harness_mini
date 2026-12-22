@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import glob
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from fnmatch import fnmatchcase
@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from pydantic import BaseModel
 
-from hc.core.types import Frozen, PermissionDecision
+from hc.core.types import Event, Frozen, PermissionDecision, SessionGrant
 from hc.policy.approval import ApprovalPort, ApprovalResponse, describe
 from hc.policy.bash_analysis import analyse
 from hc.policy.paths import PathError, ProtectedPathError, confine
@@ -154,6 +154,14 @@ class PermissionEngine:
         self.approval_timeout_s = approval_timeout_s
         self.session_grants: list[Rule] = []
 
+    def recall(self, events: Iterable[Event]) -> None:
+        """Rebuild the session's grants from the log."""
+        self.session_grants = [
+            _session_rule(event.grant)
+            for event in events
+            if isinstance(event, PermissionDecision) and event.grant
+        ]
+
     def classify(self, tool: Tool[Any], args: BaseModel, ctx: ToolContext) -> Decision:
         """Asks nobody and changes nothing, so it is safe to call twice."""
         try:
@@ -237,10 +245,12 @@ class PermissionEngine:
             answer = answers.get(p.call.id)
             decision = self.resolve(p, answer, ctx) if answer else NO_ANSWER
             decisions[p.call.id] = decision
+            granted = answer is not None and answer.choice == "allow_session"
             self._record(
                 p,
                 "ask_allowed" if decision.allowed else "ask_denied",
                 f"{decision.rule} (asked because: {before.rule})",
+                self.session_grants[-1] if granted else None,
             )
         return decisions
 
@@ -249,8 +259,12 @@ class PermissionEngine:
         p: Prepared,
         decision: Literal["allow", "deny", "ask_allowed", "ask_denied"],
         rule: str | None,
+        granted: Rule | None = None,
     ) -> None:
-        self.record(PermissionDecision(call_id=p.call.id, decision=decision, rule=rule))
+        grant = SessionGrant(tool=granted.tool, pattern=granted.pattern) if granted else None
+        self.record(
+            PermissionDecision(call_id=p.call.id, decision=decision, rule=rule, grant=grant)
+        )
 
     async def _ask(self, pending: list[Prepared], ctx: ToolContext) -> dict[str, ApprovalResponse]:
         assert self.approvals is not None
@@ -282,4 +296,8 @@ def grant_for(tool: Tool[Any], args: BaseModel, ctx: ToolContext) -> Rule:
     """Exactly what the user saw, for a command with its directory: `rm -rf *` approved in one
     folder must not run in another, nor `rm -rf build src` after `rm -rf build`."""
     whole = access_of(tool, args, ctx).whole
-    return Rule(verdict=Verdict.ALLOW, tool=tool.name, pattern=glob.escape(whole), source="session")
+    return _session_rule(SessionGrant(tool=tool.name, pattern=glob.escape(whole)))
+
+
+def _session_rule(grant: SessionGrant) -> Rule:
+    return Rule(verdict=Verdict.ALLOW, tool=grant.tool, pattern=grant.pattern, source="session")

@@ -6,12 +6,14 @@ from hc.core.types import (
     Checkpoint,
     Compaction,
     Event,
+    FileSnapshot,
     Interruption,
     Message,
     ModelStep,
     PermissionDecision,
     Rewind,
     Role,
+    SessionGrant,
     SystemNote,
     ToolResult,
     ToolRound,
@@ -28,11 +30,14 @@ RESULTS = Message(role=Role.TOOL, parts=(ToolResult(call_id=CALL.id, content=[])
 ONE_OF_EACH: list[Event] = [
     UserInput(message=USER),
     ModelStep(response=RESPONSE, model="m"),
-    PermissionDecision(call_id=CALL.id, decision="allow", rule=None),
-    ToolRound(message=RESULTS, durations_ms={CALL.id: 3}),
+    PermissionDecision(
+        call_id=CALL.id, decision="allow", rule=None, grant=SessionGrant(tool="bash", pattern="x")
+    ),
+    ToolRound(message=RESULTS, durations_ms={CALL.id: 3}, files_seen={"/a": "hash"}),
     SystemNote(message=text_message(Role.SYSTEM, "note")),
     Interruption(call_ids=(CALL.id,), reason="ctrl-c"),
     Checkpoint(snapshot_id="s"),
+    FileSnapshot(path="a", blob="hash", mode=0o644),
     Compaction(summary=USER, replaced_until="x"),
     Rewind(to_checkpoint="s"),
 ]

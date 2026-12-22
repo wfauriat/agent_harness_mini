@@ -266,3 +266,57 @@ seed 1 differed. One prompt of up to 80 output tokens, without thinking, so not 
 - It ran `pytest`, fixed both bugs without touching the tests, and ran `pytest` again, in 8 tool calls. Default
   prefixes and the mode allowed every call; nothing was denied. With the file tools only, the pricing bug took 3 calls.
 - Twice it tried to edit a file it had not read. The error message was enough for it to read the file and try again.
+
+## M5 (22 December 2026)
+
+### Additions and deviations
+
+- **The log holds what a resume needs.** `ToolRound.files_seen` has the hash of each file read or written, and
+  `PermissionDecision.grant` the session rule the user gave, with its directory. Both are optional fields.
+- **New event `FileSnapshot`** (path, blob, mode), logged before a tool writes. SPEC Section 4.1 has no place for the
+  link between a checkpoint and the saved files. In the log it survives a crash.
+- **The checkpoint comes before the request** (M1, problems found), so undoing a turn removes the request too.
+- **File snapshots are not redacted**, although SPEC Section 10 says that everything is: an undo would write
+  `[redacted]` into the user's file. They stay in the session folder, which only the user can read.
+- **An undo never loses the user's work.** If a file differs from what the agent last wrote, that version is saved
+  first and the output says where. If the agent only read the user's version, it still counts as the user's.
+- **`hc undo` counts turns from 1** and leaves out turns already undone. It lists the commands that ran, except those
+  that only read. It checks all saved files before it changes anything.
+- **A resumed session starts with a note** that the shell is new. The transcript may say that it is in a subfolder.
+- **The size of the last request is recalled on resume.** An estimate from nothing is up to 30% too high, and could
+  refuse a session that still fits.
+- **Wire log.** `on` keeps each request body and the assembled response, `full` also the raw chunks. SPEC Section 11
+  asks for the chunks in both. A secret can be split over chunks, where no pattern finds it, so `full` withholds the
+  chunks of a response that contained one.
+- **The log follows `$XDG_DATA_HOME`**; the default folder is the one of SPEC Section 10.
+
+### Problems found in the note's sketches
+
+- **A torn last line is ignored but not removed**, so the next event is appended to it. The log then has a corrupt
+  line in the middle and cannot be loaded again. Here the torn part is cut off.
+- **`read_text().splitlines()`** also splits at characters such as U+2028, which JSON leaves as they are. One such
+  character in a file the model reads would make the session unreadable. The log is split at `\n` bytes.
+- **Any invalid last line counts as torn.** An event from a newer version would be dropped without a word. Here only
+  broken JSON counts as torn; the rest is an error.
+- **A write that fails half way**, on a full disk, leaves a fragment for the next event. Here it is cut off as well.
+
+### Deferred
+
+- `hc resume` and `hc chat`: M7, with the terminal. The parts are ready (`session/resume.py`).
+- `hc inspect`: M8. It will read a session without taking its lock.
+
+### Known limits
+
+- **Redaction knows common key formats and random-looking values after words like `token`.** A plain password in a
+  sentence is not recognised.
+- **After a resume, the model sees `[redacted]`** where the secret was. On Claude, redacting inside signed thinking
+  would make the history invalid; M10 must deal with that.
+- **Undo leaves empty folders** that the agent created, and says so.
+- **Old sessions are not deleted.** There is no retention setting yet.
+
+### Live observations (`qwen3:8b`)
+
+- A session went on in a new process: the model knew what it had changed. The prefill of the first request took
+  209 ms for 1,493 tokens, so Ollama's prefix cache survives a restart of the harness.
+- One prefill in the middle of a turn took 9.6 s instead of about 0.3 s. The wire log showed that the request only
+  extended the one before, and replaying it twice took 284 and 278 ms. The cause was outside the harness.

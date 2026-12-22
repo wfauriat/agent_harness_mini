@@ -38,6 +38,27 @@ denied"). Install the profile that Ubuntu ships for it:
 Routine commands are `git status`, `git diff`, `git log`, `ls`, `pwd`, `cat`, `head`, `tail`, `wc`,
 `pytest` and `ruff check`, without options that write files.
 
+## Sessions
+
+Each session is a folder in `~/.local/share/hc/sessions/` (or under `$XDG_DATA_HOME`):
+
+| File | Content |
+| :-- | :-- |
+| `events.jsonl` | everything that happened, one event per line; the source of truth |
+| `meta.json` | title, workspace, model, cost |
+| `blobs/` | long outputs, and files as they were before the agent changed them |
+| `wire.jsonl` | the exact requests to the model and its answers |
+
+    uv run hc undo <session>             # take back the last turn
+    uv run hc undo <session> --turn 2    # take back turn 2 and all later ones
+
+An undo restores the files that the agent changed with its file tools, and removes the turn from the
+conversation. It cannot undo what shell commands changed, and lists those commands. If you changed a
+file after the agent did, your version is saved first, and the output says where.
+
+Strings that look like keys or tokens are replaced by `[redacted]` in all these files, except in the
+saved copies of your own files, which must stay exact.
+
 ## Configuration
 
 `~/.config/hc/config.toml`:

@@ -141,6 +141,12 @@ class ToolRound(EventBase):
     kind: Literal["tool_round"] = "tool_round"
     message: Message
     durations_ms: dict[str, int]  # by call id; empty when nothing ran
+    files_seen: dict[str, str] = {}  # content hashes of files read or written, by path
+
+
+class SessionGrant(Frozen):
+    tool: str
+    pattern: str
 
 
 class PermissionDecision(EventBase):
@@ -148,6 +154,7 @@ class PermissionDecision(EventBase):
     call_id: str
     decision: Literal["allow", "deny", "ask_allowed", "ask_denied"]
     rule: str | None
+    grant: SessionGrant | None = None  # what the user allowed for the rest of the session
 
 
 class SystemNote(EventBase):
@@ -165,6 +172,15 @@ class Compaction(EventBase):
 class Checkpoint(EventBase):
     kind: Literal["checkpoint"] = "checkpoint"
     snapshot_id: str
+
+
+class FileSnapshot(EventBase):
+    """A file as it was before a tool wrote to it."""
+
+    kind: Literal["file_snapshot"] = "file_snapshot"
+    path: str  # in the workspace
+    blob: str | None  # None if there was no such file
+    mode: int | None = None
 
 
 class Interruption(EventBase):
@@ -186,6 +202,7 @@ Event = Annotated[
     | SystemNote
     | Compaction
     | Checkpoint
+    | FileSnapshot
     | Interruption
     | Rewind,
     Field(discriminator="kind"),

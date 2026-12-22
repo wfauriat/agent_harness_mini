@@ -37,6 +37,7 @@ from hc.providers.base import (
     ToolArgsDelta,
     ToolCallStarted,
 )
+from hc.session.wire import WireLog
 
 VENDOR = "ollama"
 DEFAULT_HOST = "http://localhost:11434"
@@ -55,11 +56,13 @@ class OllamaProvider:
         host: str = DEFAULT_HOST,
         keep_alive: str = "30m",
         transport: httpx.AsyncBaseTransport | None = None,
+        wire: WireLog | None = None,
     ) -> None:
         self.num_ctx = num_ctx
         self.host = host
         self.keep_alive = keep_alive
         self.transport = transport
+        self.wire = wire or WireLog()
         self.capabilities = Capabilities(
             context_window=num_ctx,
             reasoning_visibility="raw",
@@ -109,6 +112,8 @@ class OllamaProvider:
     async def stream(self, req: ModelRequest) -> AsyncIterator[StreamEvent]:
         body = self.request_body(req)
         reply = _Reply(id_prefix=f"call_{len(req.messages)}")
+        exchange = self.wire.request(VENDOR, body)
+        problem: str | None = "abandoned before it was complete"
         timeout = httpx.Timeout(300, connect=5)  # loading and prefill can take a while
         try:
             async with (
@@ -119,20 +124,32 @@ class OllamaProvider:
             ):
                 if response.is_error:
                     await response.aread()
+                    problem = f"HTTP {response.status_code}: {response.text}"
                     yield Completed(response=self._error(response, req.model))
                     return
                 async for line in response.aiter_lines():
                     if line.strip():
-                        for event in reply.feed(json.loads(line)):
+                        chunk = json.loads(line)
+                        exchange.chunk(chunk)
+                        for event in reply.feed(chunk):
                             yield event
+            problem = None if reply.final else "the stream ended early"
+        except ProviderError as error:
+            problem = str(error)
+            raise
         except httpx.ConnectError as error:
+            problem = repr(error)
             raise ProviderUnavailable(
                 f"Cannot reach Ollama at {self.host}. Start it with `ollama serve`."
             ) from error
         except httpx.TransportError as error:
+            problem = repr(error)
             raise ProviderError(f"Connection to Ollama lost: {error!r}") from error
         except json.JSONDecodeError as error:
+            problem = f"a line that is not JSON: {error.doc!r}"
             raise ProviderError(f"Ollama sent a line that is not JSON: {error.doc!r}") from error
+        finally:  # also when the turn is interrupted
+            exchange.done(reply.received(), problem)
         yield Completed(response=reply.finish())
 
     def _error(self, response: httpx.Response, model: str) -> ModelResponse:
@@ -251,13 +268,24 @@ class _Reply:
                 events += self._calls_from_text()
         return events
 
+    def raw(self) -> dict[str, Any]:
+        """The message as received, for replay."""
+        raw: dict[str, Any] = {"content": self.content}
+        if self.thinking:
+            raw["thinking"] = self.thinking
+        if self.native_calls:
+            raw["tool_calls"] = self.native_calls
+        return raw
+
+    def received(self) -> dict[str, Any]:
+        """The whole response, assembled, for the wire log."""
+        return (self.final or {}) | {"message": self.raw()}
+
     def finish(self) -> ModelResponse:
         if self.final is None:
             raise ProviderError("Ollama closed the stream before the response was complete")
         parts: list[Part] = []
-        raw: dict[str, Any] = {"content": self.content}
         if self.thinking:
-            raw["thinking"] = self.thinking
             parts.append(
                 OpaquePart(
                     vendor=VENDOR,
@@ -267,9 +295,7 @@ class _Reply:
                 )
             )
         text = self.content
-        if self.native_calls:
-            raw["tool_calls"] = self.native_calls
-        elif self.calls:
+        if self.calls and not self.native_calls:
             text = CALL_TEXT.sub("", text)
         if text.strip():
             parts.append(TextPart(text=text))
@@ -284,7 +310,9 @@ class _Reply:
             case _:
                 stop = StopReason.OTHER
         return ModelResponse(
-            message=Message(role=Role.ASSISTANT, parts=tuple(parts), vendor=VENDOR, raw=(raw,)),
+            message=Message(
+                role=Role.ASSISTANT, parts=tuple(parts), vendor=VENDOR, raw=(self.raw(),)
+            ),
             stop=stop,
             stop_detail=reason,
             usage=Usage(

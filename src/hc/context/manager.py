@@ -1,7 +1,7 @@
 """What the model sees of the event log, and how much room is left. Compaction arrives in M6."""
 
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
 from hc.core.types import (
     Checkpoint,
@@ -45,6 +45,18 @@ class ContextBudget:
         if response.usage.prompt_tokens and response.message.parts:
             self._known = (*request.messages, response.message)
             self._known_tokens = response.usage.prompt_tokens + response.usage.output_tokens
+
+    def recall(self, events: Sequence[Event]) -> None:
+        """After a resume: take the last measured size that still holds."""
+        usage = {
+            id(e.response.message): e.response.usage for e in events if isinstance(e, ModelStep)
+        }
+        messages = project(events)
+        for end in range(len(messages), 0, -1):
+            if (last := usage.get(id(messages[end - 1]))) and last.prompt_tokens:
+                self._known = messages[:end]
+                self._known_tokens = last.prompt_tokens + last.output_tokens
+                return
 
     def used(self, request: ModelRequest) -> int:
         n = len(self._known)
