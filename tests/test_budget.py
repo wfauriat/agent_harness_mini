@@ -14,7 +14,7 @@ class Compactor:
         self.seen: list[ModelRequest] = []
         self.summary = summary
 
-    async def __call__(self, request, events):
+    async def __call__(self, request, events, ask, budget):
         self.seen.append(request)
         return Compaction(summary=self.summary, replaced_until=events[-1].id)
 

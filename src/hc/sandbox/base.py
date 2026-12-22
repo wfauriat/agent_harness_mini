@@ -6,6 +6,7 @@ from typing import Protocol
 
 from hc.core.errors import HarnessError
 from hc.core.types import Frozen
+from hc.sandbox.process import Finished
 
 
 class SandboxError(HarnessError):
@@ -31,8 +32,10 @@ class Sandbox(Protocol):
         """Where the next command will run; None if a new shell will start for it."""
         ...
 
-    def one_off(self, argv: Sequence[str], *, workspace: Path) -> list[str]:
-        """The command line that runs a program by itself, confined, on read-only files."""
+    async def run_alone(
+        self, argv: Sequence[str], *, workspace: Path, stdin: bytes | None = None
+    ) -> Finished:
+        """Run a program apart from the shell, confined, on a read-only workspace."""
         ...
 
     async def exec(self, command: str, *, cwd: Path, timeout_s: float) -> ExecResult:

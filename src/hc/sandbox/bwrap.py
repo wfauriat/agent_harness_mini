@@ -12,6 +12,7 @@ from pathlib import Path, PurePath
 
 from hc.policy.paths import is_protected
 from hc.sandbox.base import ExecResult, SandboxError
+from hc.sandbox.process import Finished, run_process
 from hc.sandbox.shell import BASH, PersistentShell, shell_environment
 
 SYSTEM = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc")
@@ -37,6 +38,7 @@ class BwrapSandbox:
         env = shell_environment(os.environ)
         programs = [str(f / "bin") for f in self.read_only if (f / "bin").is_dir()]
         env["PATH"] = ":".join([*programs, env.get("PATH", "/usr/bin:/bin")])
+        self.env = env
         self._shell = PersistentShell(
             lambda cwd: [*self._bwrap(cwd, self.writable), *BASH], env, "/tmp", own_pids=True
         )
@@ -65,14 +67,20 @@ class BwrapSandbox:
     def directory(self) -> Path | None:
         return self._shell.directory
 
-    def one_off(self, argv: Sequence[str], *, workspace: Path) -> list[str]:
+    async def run_alone(
+        self, argv: Sequence[str], *, workspace: Path, stdin: bytes | None = None
+    ) -> Finished:
+        command = self._alone(argv, workspace)
+        return await run_process(command, cwd=workspace, env=self.env, stdin=stdin)
+
+    def _alone(self, argv: Sequence[str], workspace: Path) -> list[str]:
         program = argv[0]
         visible = ["--ro-bind", program, program] if program.startswith("/") else []
         return [*self._bwrap(workspace, writable=False), *visible, *argv]
 
     def check(self, workspace: Path) -> None:
         """Raises SandboxError, with the reason, if bubblewrap does not work here."""
-        argv = self.one_off(["true"], workspace=workspace.resolve())
+        argv = self._alone(["true"], workspace.resolve())
         try:
             done = subprocess.run(argv, capture_output=True, text=True, timeout=20)
         except FileNotFoundError:

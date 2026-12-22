@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from hc.sandbox.base import ExecResult
+from hc.sandbox.process import Finished, run_process
 from hc.sandbox.shell import BASH, PersistentShell, shell_environment
 
 
@@ -22,8 +23,11 @@ class LocalSandbox:
     def directory(self) -> Path | None:
         return self._shell.directory
 
-    def one_off(self, argv: Sequence[str], *, workspace: Path) -> list[str]:
-        return list(argv)
+    async def run_alone(
+        self, argv: Sequence[str], *, workspace: Path, stdin: bytes | None = None
+    ) -> Finished:
+        env = shell_environment(os.environ)
+        return await run_process(argv, cwd=workspace, env=env, stdin=stdin)
 
     async def exec(self, command: str, *, cwd: Path, timeout_s: float) -> ExecResult:
         return await self._shell.exec(command, cwd=cwd, timeout_s=timeout_s)

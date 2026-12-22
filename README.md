@@ -38,6 +38,19 @@ denied"). Install the profile that Ubuntu ships for it:
 Routine commands are `git status`, `git diff`, `git log`, `ls`, `pwd`, `cat`, `head`, `tail`, `wc`,
 `pytest` and `ruff check`, without options that write files.
 
+## What the model sees
+
+- **System prompt:** `src/hc/context/prompts/small.md` for small models, `large.md` for large ones. It never
+  changes during a session.
+- **Environment:** the first message describes the folder, git state, files and tools, and includes the project's
+  `AGENTS.md` if there is one.
+- **Notes:** the harness tells the model when files change behind its back, when it repeats itself or keeps failing,
+  and when its steps run out. The same call five times in a row ends the turn.
+- **Lint feedback:** an edit of a Python file reports the `ruff` problems that it introduced, and only those. `ruff`
+  must be available in the sandbox (`read_only` below).
+- **Compaction:** when the context window fills up, the model summarises the session and goes on from the summary. The
+  harness adds what it knows for certain from the log. The full history stays in `events.jsonl`.
+
 ## Sessions
 
 Each session is a folder in `~/.local/share/hc/sessions/` (or under `$XDG_DATA_HOME`):
@@ -62,6 +75,11 @@ saved copies of your own files, which must stay exact.
 ## Configuration
 
 `~/.config/hc/config.toml`:
+
+    [profiles.local]
+    reasoning = "off"             # no thinking: much faster, less careful
+    max_steps = 40                # per turn
+    compaction_threshold = 0.8    # share of the window, with room for the output
 
     [sandbox]
     # Folders that commands may read besides the workspace. If one has a bin folder, its programs

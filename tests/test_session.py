@@ -311,7 +311,8 @@ async def test_resuming_restores_what_the_log_implies(tmp_path):
     await sandbox.close()
     assert_append_only([*first.provider.requests, *again.provider.requests])
     notes = [e.message.text() for e in again.store.events if isinstance(e, SystemNote)]
-    assert len(notes) == 1 and "The shell starts again" in notes[0]
+    assert len(notes) == 2 and "The shell starts again" in notes[0]
+    assert "These files changed since you last saw them: a." in notes[1]
     assert (again.root / "b").read_text() == "newer"
     last = [r for m in project(again.store.events) for r in m.tool_results()][-1]
     assert last.is_error and "changed since you last read it" in last.content[0].text

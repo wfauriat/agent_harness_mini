@@ -1,5 +1,3 @@
-import asyncio
-import contextlib
 import shutil
 import sys
 from pathlib import Path
@@ -8,6 +6,7 @@ from typing import Literal
 from pydantic import Field
 
 from hc.policy.paths import PROTECTED, PathError
+from hc.sandbox.process import run_process
 from hc.tools.base import Args, Effect, Tool, ToolContext, ToolOutput, error_output, text_output
 from hc.tools.files import readable_path
 from hc.tools.walk import IGNORED_DIRS
@@ -52,29 +51,15 @@ class Grep(Tool[GrepArgs]):
         rg = shutil.which("rg")
         if rg and inside:
             # Confined, because rg could follow a link that was swapped in while it searched.
-            argv = ctx.sandbox.one_off(_ripgrep(rg, args, target), workspace=root)
+            done = await ctx.sandbox.run_alone(_ripgrep(rg, args, target), workspace=root)
         else:
-            argv = _fallback(args, target)
-        process = await asyncio.create_subprocess_exec(
-            *argv,
-            cwd=root,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            out, err = await process.communicate()
-        finally:
-            if process.returncode is None:  # timed out or interrupted
-                with contextlib.suppress(ProcessLookupError):
-                    process.kill()
-                await process.wait()
-        if process.returncode == 1 and not err:
+            done = await run_process(_fallback(args, target), cwd=root)
+        if done.exit_code == 1 and not done.err:
             hint = "" if args.ignore_case else " Try ignore_case, or a shorter pattern."
             return text_output(f"No matches.{hint}")
-        if not out and process.returncode:
-            return error_output(f"grep failed: {err.decode(errors='replace').strip()}")
-        lines = out.decode(errors="replace").rstrip("\n").split("\n")
+        if not done.out and done.exit_code:
+            return error_output(f"grep failed: {done.err.decode(errors='replace').strip()}")
+        lines = done.out.decode(errors="replace").rstrip("\n").split("\n")
         return text_output("\n".join(line.removeprefix("./") for line in lines))
 
 

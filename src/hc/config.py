@@ -24,6 +24,7 @@ model = "qwen3:8b"
 prompt_profile = "small"
 reasoning = "high"
 max_output_tokens = 4096
+max_tool_output = 6000             # about 2,000 tokens, an eighth of the window
 [profiles.local.options]
 num_ctx = 16384                    # the largest that stays on the GPU: DECISIONS.md, P1
 temperature = 0.6
@@ -39,6 +40,9 @@ class Profile(Frozen):
     prompt_profile: str
     reasoning: Reasoning
     max_output_tokens: int
+    max_steps: int = 40  # per turn
+    max_tool_output: int = 30_000  # characters of one tool result
+    compaction_threshold: float = 0.8  # share of the window, with room for the output
     options: dict[str, Any] = {}
 
 

@@ -162,7 +162,7 @@ class DiskStore(MemoryStore):
         self._size += len(line)
         super().append(event)
         if isinstance(event, UserInput) and not self.meta.title:
-            title = " ".join(event.message.text().split())[:80]
+            title = " ".join(event.request.split())[:80]
             self._update_meta(title=redact_json(title))
 
     def _write(self, data: bytes) -> None:

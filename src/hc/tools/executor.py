@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from hc.core.errors import HarnessError
 from hc.core.types import Message, Role, ToolCall, ToolResult
 from hc.policy.permissions import Decision, PermissionPolicy
+from hc.runtime.hooks import HookBlocked, HookBus
 from hc.runtime.sink import EventSink
 from hc.tools.base import (
     Tool,
@@ -21,6 +22,8 @@ from hc.tools.base import (
     validate_call,
 )
 from hc.tools.shaping import shape_output
+
+HOOK_TIMEOUT_S = 10.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,10 +55,17 @@ def ordered_batches[P: Prepared](prepared: Sequence[P]) -> list[list[P]]:
 
 
 class ToolExecutor:
-    def __init__(self, registry: ToolRegistry, policy: PermissionPolicy, sink: EventSink) -> None:
+    def __init__(
+        self,
+        registry: ToolRegistry,
+        policy: PermissionPolicy,
+        sink: EventSink,
+        hooks: HookBus | None = None,
+    ) -> None:
         self.registry = registry
         self.policy = policy
         self.sink = sink
+        self.hooks = hooks or HookBus()
 
     def prepare(self, call: ToolCall) -> Prepared:
         tool = self.registry.get(call.name)
@@ -113,11 +123,15 @@ class ToolExecutor:
         if decision is None or not decision.allowed:
             message = decision.message_for_model if decision else ""
             return error_output(message or "Not permitted.")
-        assert p.tool is not None
+        assert p.tool is not None and p.args is not None
         deadline = asyncio.timeout(p.tool.timeout_s)
         try:
             async with deadline:
+                for hook in self.hooks.pre:
+                    await hook(p.tool, p.args, ctx)
                 out = await p.tool.run(p.args, ctx)
+        except HookBlocked as error:
+            out = error_output(f"{p.tool.name} was blocked: {error}")
         except HarnessError as error:  # its message is meant to be read
             out = error_output(f"{p.tool.name} failed: {error}")
         except Exception as error:  # a failing tool is a result; cancellation still propagates
@@ -125,4 +139,10 @@ class ToolExecutor:
                 out = error_output(f"{p.tool.name} timed out after {p.tool.timeout_s:g} s.")
             else:
                 out = error_output(f"{p.tool.name} failed: {type(error).__name__}: {error}")
+        for hook in self.hooks.post:
+            try:
+                async with asyncio.timeout(HOOK_TIMEOUT_S):
+                    out = await hook(p.tool, p.args, out, ctx) or out
+            except Exception as error:  # the call itself was done, so its result stands
+                await self.sink.note(f"A check after {p.tool.name} failed: {error!r}")
         return shape_output(out, p.tool.output_budget(ctx), ctx.blobs)

@@ -320,3 +320,62 @@ seed 1 differed. One prompt of up to 80 output tokens, without thinking, so not 
   209 ms for 1,493 tokens, so Ollama's prefix cache survives a restart of the harness.
 - One prefill in the middle of a turn took 9.6 s instead of about 0.3 s. The wire log showed that the request only
   extended the one before, and replaying it twice took 284 and 278 ms. The cause was outside the harness.
+
+## M6 (22 December 2026)
+
+### Additions and deviations
+
+- **`runtime/agent.py`** puts a session together from its configuration (`new_session`, `open_agent`). Section 3.1 does
+  not list it; the command line, the evaluation and the sub-agent all need it. `core/log.py` has `live_events`, the
+  log without the turns that were undone.
+- **Tool descriptions stay next to the tools**, and are the ones for small models. A prompt profile can replace them, as
+  `large.md` does for three tools. SPEC Section 5.4 wants all of them in the profile.
+- **The harness's own `git status` runs in the sandbox**, with `core.fsmonitor` off: a repository's settings can make git
+  run a program. `Sandbox.one_off` became `run_alone`, which also keeps secrets out of the environment.
+- **File names in the preamble cannot pass for tags or for new lines.** `AGENTS.md` is cut at the size of a tool output.
+- **Lint feedback compares the file before and after the edit**, in two parallel runs of `ruff`. SPEC Section 6 records
+  the problems when a file is first read. The comparison needs no state, costs nothing on a read, and never blames the
+  agent for what somebody else changed in between. Numbers in "line N" are ignored, since an edit shifts them.
+- **Runaway detection allows progress.** A successful write starts the count of the other calls again; otherwise running
+  the tests after each of five changes would end the turn.
+- **A hook that fails after a call** is reported to the user, and the result of the call stands.
+
+### Compaction
+
+- **A summary is not a source of facts.** In a live run, the model's summary said that both bugs were fixed and all tests
+  passed, when it had not changed a file; it then declared success. The harness now adds from the log which files were
+  changed, how the last commands ended, and which files are out of view. The model gets this list for writing the summary
+  too.
+- **The summary message** has the environment, the user's last request word for word, the summary, the facts, and the
+  instruction to go on, in this order. SPEC Section 8 has only the summary, which loses the environment and `AGENTS.md`.
+  With the request at the end, the model started again from the beginning.
+- **The files count as unread afterwards**, because the model no longer has their contents.
+- **If the model gives no summary** (it called a tool, or the history is too long), long results are shortened first, and
+  as a last resort the earlier summary and the facts have to do. The session goes on.
+- **No compaction without gain**: not before the model's first step, and not until the prompt has grown by half since the
+  last one, unless it no longer fits. The rough estimate at the start of a session had triggered one at once.
+- **The summary is written without thinking** on models whose template drops it anyway. It takes 4 s instead of 15 s.
+- **Its cost counts**, also after a resume: `Compaction.usage`.
+- **The budget no longer counts reasoning that the template drops.** At the start of the second turn of the session
+  recorded in M5 it assumed 2,941 tokens where Ollama counted 1,493; now it assumes 1,614.
+
+### Problems found in the note's sketches
+
+- **A note is never sent twice** (`last_sent`), so the model does not hear of a second change to the same file. Here a
+  note can come back once its reason has gone away.
+- **`environment_preamble` puts file names into tags unchecked**, and `git status` runs outside the sandbox.
+- **Replacing the whole history loses the preamble**, and with it the project's instructions.
+
+### Known limits
+
+- **A note costs the local model its reasoning** from earlier in the turn (M0, P9).
+- **A changed prompt profile is noticed on resume but not prevented** (`Agent.prompt_changed`). M7 should show it. On
+  Claude, a changed system prompt invalidates earlier reasoning; M10 must keep the original.
+- **A summary can still contain a wrong diagnosis**, and the model tends to follow it.
+- **`ruff` must be in the sandbox** (`read_only`). Without it there is no lint feedback, and no message says so.
+
+### Live observations (`qwen3:8b`)
+
+- One bug, with a compaction in the middle of the task. Session with thinking: solved in 5 of 5 completed runs, one more
+  hit the time limit. Session without thinking: 1 of 4. Whether the summary was written with thinking made no
+  difference (2 of 2 and 3 of 3). Few runs of one task: M8 should measure this properly.

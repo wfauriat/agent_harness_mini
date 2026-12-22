@@ -59,7 +59,7 @@ class Turn:
 
     @property
     def request(self) -> str:
-        return next((e.message.text() for e in self.events if isinstance(e, UserInput)), "")
+        return next((e.request for e in self.events if isinstance(e, UserInput)), "")
 
 
 def turns(events: Sequence[Event]) -> list[Turn]:

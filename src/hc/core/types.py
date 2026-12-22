@@ -128,7 +128,13 @@ class EventBase(Frozen):
 
 class UserInput(EventBase):
     kind: Literal["user_input"] = "user_input"
-    message: Message
+    message: Message  # the environment preamble may come before what the user typed
+
+    @property
+    def request(self) -> str:
+        """What the user typed."""
+        last = self.message.parts[-1]
+        return last.text if isinstance(last, TextPart) else ""
 
 
 class ModelStep(EventBase):
@@ -166,6 +172,7 @@ class Compaction(EventBase):
     kind: Literal["compaction"] = "compaction"
     summary: Message
     replaced_until: str  # id of the last event summarised
+    usage: Usage | None = None  # of the request for the summary
     vendor_payload: dict[str, Any] | None = None
 
 

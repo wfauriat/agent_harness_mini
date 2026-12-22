@@ -2,6 +2,7 @@
 
 import difflib
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Flag, auto
 from pathlib import Path
@@ -54,14 +55,14 @@ class ToolOutput(Frozen):
 
 
 def text_output(text: str, display: str | None = None) -> ToolOutput:
-    return ToolOutput(content=(_part(text),), display=display)
+    return ToolOutput(content=(text_part(text),), display=display)
 
 
 def error_output(text: str) -> ToolOutput:
-    return ToolOutput(content=(_part(text),), is_error=True)
+    return ToolOutput(content=(text_part(text),), is_error=True)
 
 
-def _part(text: str) -> TextPart:
+def text_part(text: str) -> TextPart:
     """File names that are not UTF-8 hold characters that no request can carry."""
     return TextPart(text=text.encode(errors="replace").decode())
 
@@ -122,10 +123,14 @@ class Tool[In: BaseModel](ABC):
 
 
 class ToolRegistry:
-    def __init__(self, tools: list[Tool[Any]]) -> None:
+    def __init__(
+        self, tools: list[Tool[Any]], descriptions: Mapping[str, str] | None = None
+    ) -> None:
+        """`descriptions` replace those of the tools they name, for another kind of model."""
         self._tools = {t.name: t for t in tools}
         if len(self._tools) != len(tools):
             raise ValueError("two tools have the same name")
+        self._descriptions = dict(descriptions or {})
 
     @property
     def names(self) -> list[str]:
@@ -133,7 +138,13 @@ class ToolRegistry:
 
     def specs(self) -> tuple[ToolSpec, ...]:
         """In a fixed order, because it is part of the cached prompt prefix."""
-        return tuple(self._tools[name].spec() for name in self.names)
+        specs = (self._tools[name].spec() for name in self.names)
+        return tuple(
+            spec.model_copy(update={"description": self._descriptions[spec.name]})
+            if spec.name in self._descriptions
+            else spec
+            for spec in specs
+        )
 
     def get(self, name: str) -> Tool[Any] | None:
         return self._tools.get(name)

@@ -7,7 +7,8 @@ import stat
 from collections.abc import Iterable
 from pathlib import Path
 
-from hc.core.types import Checkpoint, Event, Rewind, ToolRound
+from hc.core.log import live_events
+from hc.core.types import Compaction, Event, ToolRound
 from hc.policy.paths import confine, open_beneath
 from hc.session.blobs import BlobStore
 
@@ -43,21 +44,35 @@ class FileTracker:
         return new
 
     def recall(self, events: Iterable[Event]) -> None:
-        """Rebuild from the log. An undone turn does not count."""
+        """Rebuild from the log. After a compaction the model no longer has the contents, so it
+        must read a file again before it may change it."""
         seen: dict[str, str] = {}
-        at_checkpoint: dict[str, dict[str, str]] = {}
-        for event in events:
-            match event:
-                case ToolRound():
-                    seen |= event.files_seen
-                case Checkpoint():
-                    at_checkpoint[event.snapshot_id] = dict(seen)
-                case Rewind():
-                    seen = dict(at_checkpoint[event.to_checkpoint])
-                case _:
-                    pass
+        for event in live_events(events):
+            if isinstance(event, ToolRound):
+                seen |= event.files_seen
+            elif isinstance(event, Compaction):
+                seen = {}
         self.seen = {Path(path): (known, 0.0) for path, known in seen.items()}
         self._new = {}
+
+    def changed(self, root: Path) -> list[str]:
+        """Files in the workspace that are no longer as the model last saw them."""
+        found: list[str] = []
+        for path, (known, mtime) in self.seen.items():
+            if not path.is_relative_to(root):
+                continue
+            name = path.relative_to(root).as_posix()
+            try:
+                now = path.lstat().st_mtime
+                if now == mtime:
+                    continue
+                if digest(load(root, path, name)) == known:
+                    self.seen[path] = (known, now)
+                    continue
+            except (OSError, FileError):
+                name += " (deleted)" if not path.exists() else ""
+            found.append(name)
+        return sorted(found)
 
     def problem(self, path: Path, data: bytes) -> str | None:
         """Why the model may not write over `data`, if it may not."""

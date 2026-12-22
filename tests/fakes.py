@@ -14,6 +14,7 @@ from hc.providers.base import ModelRequest, StreamEvent
 from hc.providers.scripted import ScriptedProvider
 from hc.runtime.loop import AgentLoop
 from hc.sandbox.base import ExecResult, Sandbox
+from hc.sandbox.process import Finished, run_process
 from hc.session.blobs import BlobStore
 from hc.session.store import MemoryStore
 from hc.tools.base import Effect, Tool, ToolContext, ToolOutput, ToolRegistry, text_output
@@ -37,8 +38,10 @@ class NoSandbox:
     def __init__(self) -> None:
         self.directory: Path | None = None
 
-    def one_off(self, argv: Sequence[str], *, workspace: Path) -> list[str]:
-        return list(argv)
+    async def run_alone(
+        self, argv: Sequence[str], *, workspace: Path, stdin: bytes | None = None
+    ) -> Finished:
+        return await run_process(argv, cwd=workspace, stdin=stdin)
 
     async def exec(self, command: str, *, cwd: Path, timeout_s: float) -> ExecResult:
         raise AssertionError("this test should not run commands")

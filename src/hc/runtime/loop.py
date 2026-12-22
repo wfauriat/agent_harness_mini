@@ -3,12 +3,14 @@
 import asyncio
 import random
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from enum import StrEnum
 from typing import Any
 from uuid import uuid4
 
+from hc.context.compaction import Compactor, Preamble
 from hc.context.manager import ContextBudget, project
+from hc.context.notes import NotePolicy, TurnState, current_todo
 from hc.core.errors import ProviderError, ProviderRateLimited
 from hc.core.types import (
     Checkpoint,
@@ -20,6 +22,8 @@ from hc.core.types import (
     ModelStep,
     Role,
     StopReason,
+    SystemNote,
+    TextPart,
     ToolCall,
     ToolRound,
     Usage,
@@ -27,12 +31,11 @@ from hc.core.types import (
     text_message,
 )
 from hc.providers.base import Completed, ModelRequest, Provider, Reasoning
+from hc.runtime.runaway import Runaway
 from hc.runtime.sink import EventSink
 from hc.session.store import SessionStore
-from hc.tools.base import ToolContext, error_output
+from hc.tools.base import Effect, ToolContext, error_output
 from hc.tools.executor import ToolExecutor, as_result
-
-type Compactor = Callable[[ModelRequest, Sequence[Event]], Awaitable[Compaction]]
 
 MAX_RESUMES = 5
 MAX_RATE_LIMIT_WAITS = 5
@@ -52,6 +55,7 @@ class TurnEnd(StrEnum):
     REFUSED = "refused"
     CONTEXT_FULL = "context_full"
     STOPPED = "stopped"  # an unexpected stop reason, or too many pauses
+    RUNAWAY = "runaway"  # the same call again and again
     STEP_LIMIT = "step_limit"
     COST_LIMIT = "cost_limit"
     TIME_LIMIT = "time_limit"
@@ -72,6 +76,7 @@ class AgentLoop:
         options: dict[str, Any] | None = None,
         compact: Compactor | None = None,
         compaction_threshold: float = 0.8,
+        preamble: Preamble | None = None,
         price: Callable[[Usage], float] = lambda usage: 0.0,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
@@ -86,16 +91,17 @@ class AgentLoop:
         self.reasoning: Reasoning = reasoning
         self.options = options or {}
         self.compact = compact
+        self.preamble = preamble  # put before the first request
+        self.notes = NotePolicy()
         self.budget = ContextBudget(
             window=provider.capabilities.context_window,
             reserve=self.limits.max_output_tokens,
             threshold=compaction_threshold,
+            drops_reasoning=provider.capabilities.reasoning_replay == "template",
         )
         self.price = price
         self.sleep = sleep
-        self.cost_usd = sum(
-            price(e.response.usage) for e in store.events if isinstance(e, ModelStep)
-        )
+        self.cost_usd = sum(map(price, _usages(store.events)))
         self.budget.recall(store.events)
 
     async def run_turn(self, user_text: str, ctx: ToolContext) -> TurnEnd:
@@ -107,18 +113,22 @@ class AgentLoop:
     async def _run_turn(self, user_text: str, ctx: ToolContext) -> TurnEnd:
         # Before the request, so that undoing the turn removes the request as well.
         self.store.append(Checkpoint(snapshot_id=uuid4().hex))
-        self.store.append(UserInput(message=text_message(Role.USER, user_text)))
+        await self._record_input(user_text)
         started = time.monotonic()
         steps = resumes = 0
         overflowed = False
+        runaway = Runaway()
         output_cap = self.limits.max_output_tokens
         while True:
             if reached := self._limit_reached(steps, time.monotonic() - started):
                 await self.sink.note(f"Stopped: {reached.replace('_', ' ')} reached.")
                 return reached
             steps += 1
-            request = await self._fitting_request()
-            if request is None:
+            self._append_notes(steps, runaway, ctx)
+            if self.budget.needs_compaction(self._request()) and await self._compact(ctx):
+                self._append_notes(steps, runaway, ctx, compacted=True)
+            request = self._request()
+            if not self.budget.fits(request):
                 return await self._context_full()
             room = self.budget.room(request)
             request = request.model_copy(update={"max_output_tokens": min(output_cap, room)})
@@ -126,7 +136,10 @@ class AgentLoop:
             calls = response.message.tool_calls()
             match response.stop:
                 case StopReason.TOOL_USE | StopReason.END_TURN if calls:
-                    await self._tool_round(calls, ctx)
+                    await self._tool_round(calls, runaway, ctx)
+                    if runaway.must_stop:
+                        await self.sink.note("Stopped: the model keeps making the same call.")
+                        return TurnEnd.RUNAWAY
                 case StopReason.END_TURN:
                     return TurnEnd.ANSWERED
                 case StopReason.MAX_TOKENS if calls:
@@ -149,9 +162,10 @@ class AgentLoop:
                 case StopReason.CONTEXT_OVERFLOW:
                     # The estimate was too low. Compact and try again, once per turn.
                     self._answer_unrun(calls, "Not run: the context window is full.")
-                    if overflowed or not await self._compact(request):
+                    if overflowed or not await self._compact(ctx):
                         return await self._context_full()
                     overflowed = True
+                    self._append_notes(steps, runaway, ctx, compacted=True)
                 case _:
                     self._answer_unrun(calls, "Not run: the response ended unexpectedly.")
                     detail = f" ({response.stop_detail})" if response.stop_detail else ""
@@ -183,34 +197,64 @@ class AgentLoop:
             options=self.options,
         )
 
-    async def _fitting_request(self) -> ModelRequest | None:
-        """The next request, after compaction if it is due; None if it still does not fit."""
-        request = self._request()
-        if self.budget.needs_compaction(request) and await self._compact(request):
-            request = self._request()
-        return request if self.budget.fits(request) else None
+    async def _record_input(self, user_text: str) -> None:
+        parts = [TextPart(text=user_text)]
+        if self.preamble and not project(self.store.events):
+            parts.insert(0, TextPart(text=await self.preamble() + "\n\n"))
+        self.store.append(UserInput(message=Message(role=Role.USER, parts=tuple(parts))))
 
-    async def _compact(self, request: ModelRequest) -> bool:
+    def _append_notes(
+        self, step: int, runaway: Runaway, ctx: ToolContext, *, compacted: bool = False
+    ) -> None:
+        state = TurnState(
+            changed_files=tuple(ctx.files.changed(ctx.workspace.resolve())),
+            step=step,
+            max_steps=self.limits.max_steps,
+            repeated=runaway.repeated,
+            failing=runaway.failing,
+            compacted=compacted,
+            todo=current_todo(self.store.events) if compacted else None,
+        )
+        if notes := self.notes.due(state):
+            text = "\n\n".join(note.text for note in notes)
+            self.store.append(SystemNote(message=text_message(Role.SYSTEM, text)))
+
+    async def _compact(self, ctx: ToolContext) -> bool:
         """Runs between steps only, when every call has its result."""
         if self.compact is None:
             return False
-        self.store.append(await self.compact(request, self.store.events))
+        await self.sink.note("The context window is filling up; summarising the session.")
+        done = await self.compact(self._request(), self.store.events, self._ask, self.budget)
+        self.store.append(done)
+        self.budget.compacted(self._request())
+        ctx.files.recall(self.store.events)  # the model no longer has the files in view
         return True
+
+    async def _ask(self, request: ModelRequest) -> ModelResponse:
+        """A request on the side: its answer is neither shown nor part of the conversation."""
+        response = await self._stream_with_waits(request, shown=False)
+        await self._charge(response.usage)
+        return response
+
+    async def _charge(self, usage: Usage) -> None:
+        cost = self.price(usage)
+        self.cost_usd += cost
+        await self.sink.usage(usage, cost)
 
     async def _model_step(self, request: ModelRequest) -> ModelResponse:
         response = await self._stream_with_waits(request)
         self.store.append(ModelStep(response=response, model=self.model))
         self.budget.observe(request, response)
-        cost = self.price(response.usage)
-        self.cost_usd += cost
-        await self.sink.usage(response.usage, cost)
+        await self._charge(response.usage)
         return response
 
-    async def _stream_with_waits(self, request: ModelRequest) -> ModelResponse:
+    async def _stream_with_waits(
+        self, request: ModelRequest, *, shown: bool = True
+    ) -> ModelResponse:
         waits = 0
         while True:
             try:
-                return await self._stream(request)
+                return await self._stream(request, shown)
             except ProviderRateLimited:
                 if waits == MAX_RATE_LIMIT_WAITS:
                     raise
@@ -219,7 +263,7 @@ class AgentLoop:
                 await self.sink.note(f"Rate limited; trying again in {delay:.0f} s.")
                 await self.sleep(delay)
 
-    async def _stream(self, request: ModelRequest) -> ModelResponse:
+    async def _stream(self, request: ModelRequest, shown: bool) -> ModelResponse:
         started = time.monotonic()
         ttft_ms: int | None = None
 
@@ -233,12 +277,13 @@ class AgentLoop:
                 continue
             if ttft_ms is None:
                 ttft_ms = elapsed_ms()
-            await self.sink.stream(event)
+            if shown:
+                await self.sink.stream(event)
         if response is None:
             raise ProviderError("the stream ended before the response was complete")
         return response.model_copy(update={"latency_ms": elapsed_ms(), "ttft_ms": ttft_ms})
 
-    async def _tool_round(self, calls: list[ToolCall], ctx: ToolContext) -> None:
+    async def _tool_round(self, calls: list[ToolCall], runaway: Runaway, ctx: ToolContext) -> None:
         try:
             message, durations = await self.executor.run_round(calls, ctx)
         except BaseException:  # cancellation included: never leave a call without a result
@@ -246,9 +291,22 @@ class AgentLoop:
             raise
         seen = ctx.files.take_new()
         self.store.append(ToolRound(message=message, durations_ms=durations, files_seen=seen))
+        for call, result in zip(calls, message.tool_results(), strict=True):
+            tool = self.executor.registry.get(call.name)
+            writes = tool is not None and bool(tool.effect & Effect.WRITE)
+            runaway.record(call, result, writes=writes)
 
     def _answer_unrun(self, calls: list[ToolCall], reason: str) -> None:
         if calls:
             results = tuple(as_result(call, error_output(reason)) for call in calls)
             message = Message(role=Role.TOOL, parts=results)
             self.store.append(ToolRound(message=message, durations_ms={}))
+
+
+def _usages(events: Sequence[Event]) -> Iterator[Usage]:
+    """Of every request that was paid for, including those of undone turns."""
+    for event in events:
+        if isinstance(event, ModelStep):
+            yield event.response.usage
+        elif isinstance(event, Compaction) and event.usage:
+            yield event.usage
