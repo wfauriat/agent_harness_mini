@@ -1,7 +1,8 @@
 # Harness companion
 
 A small coding-agent harness, built milestone by milestone from `SPEC.md`.
-Deviations and measurements are in `DECISIONS.md`.
+Deviations and measurements are in `DECISIONS.md`. The design comes from `agent_harness_architecture.md`; what the build
+showed to be wrong or missing there is in `architecture_errata.md`. `companion_spec.md` is the original of `SPEC.md`.
 
     uv sync
     uv run hc chat --workspace DIR            # talk to the agent about a project
