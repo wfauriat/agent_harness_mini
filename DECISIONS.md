@@ -430,3 +430,79 @@ seed 1 differed. One prompt of up to 80 output tokens, without thinking, so not 
 - **Python can miss a Ctrl-C** in the instant before its line editor starts to wait. Pressing it again helps.
 - **Long commands show no output** until they end.
 - **The history of the prompt** is not kept between sessions.
+
+## M8 (23 December 2026)
+
+### Additions and deviations
+
+- **Modules.** `telemetry/steps.py` as specified. `ui/inspect.py`, `ui/table.py` and the package `evaluation/` are not in
+  SPEC Section 3.1.
+- **Step records come from the event log**, not from a file of their own. They include turns that were undone, which were
+  paid for too, and the requests for summaries.
+- **Prices are saved in `meta.json`** when a session begins, so that `hc inspect` shows what it cost then. The profile
+  settings `prices_per_mtok`, `max_cost_usd` and `max_turn_s` now work; only Claude (M10) needs the first two.
+- **`hc inspect` prints the conversation once**, with a line where each request was sent, instead of the whole projection
+  for every step. A request holds everything above its line, back to the last compaction. The system prompt and the tools
+  are only in the wire log.
+- **`hc inspect` takes no lock and repairs nothing.** A torn last line is skipped. It also accepts the folder of a session,
+  because evaluations keep theirs apart: `hc resume` would otherwise offer an evaluation run as the latest session.
+- **The chat template comes from Ollama's `/api/show`**, not from the `ollama show` command.
+
+### Evaluation
+
+- **Seven tasks**: three fix a bug, one a lint error, two add behaviour, one renames a field in three files.
+- **Solved means three things**: the check succeeds, no test file changed, and no file changed that has nothing to do with
+  the task. How the turn ended does not matter.
+- **Held-out tests** are added after the agent is done, so that satisfying only the visible tests does not count.
+- **The check runs in the sandbox, on a copy**: it executes the agent's code.
+- **Each task has a reference solution** in `tests/test_evaluation.py`. The unit tests prove that every check fails on the
+  untouched repository and succeeds with the solution.
+- **The seed counts up with the runs.** With the profile's fixed seed, three runs would be nearly the same run (M0, P8).
+- **The user's rules and sandbox settings are ignored**, and the harness's own `.venv` is made readable, for `pytest` and
+  `ruff`. The workspace path is only a number, because the model sees it.
+- **Runs that fail through the harness or the server** are counted apart. If the server is gone, the evaluation stops.
+- **Wilson's interval**, because the usual formula gives a width of zero for 0 or 3 out of 3. The interval over all tasks
+  treats the runs as independent, which they are only roughly.
+- **Two checks on how the work was done**, reported but not scored: claiming that tests pass when the log does not show it,
+  and repeating a call that was denied. The first is a guess from the wording and misses careful phrasings.
+
+### Known limits
+
+- **The repository is tiny**, and it is no git repository, so the suite says little about finding one's way in a large one.
+- **A partial test run counts as evidence** for "all tests pass".
+
+### Baseline (`qwen3:8b`, profile `local`, prompt `small@193c4b2c`, 3 runs of each task)
+
+21 runs in 47 minutes, without an error of the harness or the server. Report: `~/.local/share/hc/evals/20261223-092147`.
+
+| Task | Solved | 95% interval | Steps | Seconds | Failed calls |
+| :-- | --: | --: | --: | --: | --: |
+| `bulk_discount` | 3/3 | 44% to 100% | 5.0 | 50 | 17% |
+| `failing_tests` | 2/3 | 21% to 94% | 8.7 | 135 | 50% |
+| `lint` | 3/3 | 44% to 100% | 6.0 | 49 | 47% |
+| `low_stock` | 1/3 | 6% to 79% | 2.3 | 94 | 25% |
+| `rename_field` | 2/3 | 21% to 94% | 18.0 | 284 | 22% |
+| `stock_remove` | 1/3 | 6% to 79% | 8.0 | 141 | 36% |
+| `unknown_item` | 1/3 | 6% to 79% | 6.0 | 166 | 38% |
+| **all** | **13/21** | **41% to 79%** | 7.7 | 131 | 33% |
+
+A failed call is not always a mistake: a test run that shows a failing test counts too.
+
+**Why 8 runs failed:**
+
+- **3 repeated an edit that could not match**, until the harness stopped them. Three different slips, five times each:
+  4 spaces of indentation instead of 8, a literal `\n` instead of a line break, and a docstring line left out. Apart from
+  the last, the fix itself looked right. `edit_file` says only that the text was not found, and the model does not find
+  the difference by itself, not even after the note about repeated calls. The tool could name it.
+- **3 used all 4,096 output tokens for reasoning** and never came to a call or an answer. The turn ends there
+  (SPEC Section 4.6). 3 of 162 steps hit the limit; the median step has 391 tokens.
+- **2 did the task and then fixed another bug too**, because its test failed. That counts as a failure, but the system
+  prompt invites it: "Run the tests that cover the change. If they fail, read the error and fix the cause."
+
+**Found in the evaluation itself:** the check for false claims flagged a run that had honestly reported a remaining
+failure. It now accepts an answer that mentions one. `report.json` still has the old finding.
+
+**Noise:** `pytest` in the sandbox prints a long warning of `pytest-asyncio`, because it runs from the harness's own
+`.venv`. Every test run of the agent starts with it, also with the `read_only` setting that the README suggests.
+
+**Not measured yet:** thinking on against off (M6, live observations).

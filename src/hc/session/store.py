@@ -21,6 +21,7 @@ from hc.core.errors import HarnessError
 from hc.core.types import Event, Frozen, UserInput
 from hc.session.blobs import BlobStore
 from hc.session.redact import redact_json
+from hc.telemetry.steps import Prices
 
 SCHEMA_VERSION = 1
 SESSION_ID = re.compile(r"[\w-]+")
@@ -69,6 +70,7 @@ class SessionMeta(Frozen):
     model: str
     prompt_profile: str
     cost_usd: float = 0.0
+    prices: Prices | None = None  # of the model when the session began
 
 
 def sessions_folder() -> Path:
@@ -120,46 +122,22 @@ class DiskStore(MemoryStore):
 
     @classmethod
     def load(cls, root: Path, session_id: str) -> Self:
-        folder = root / session_id
-        if not SESSION_ID.fullmatch(session_id) or not (folder / "meta.json").is_file():
-            recent = sorted((p.parent.name for p in root.glob("*/meta.json")), reverse=True)[:5]
-            known = f"the latest are {', '.join(recent)}" if recent else "there are none yet"
-            raise SessionError(f"there is no session {session_id!r}; {known}")
-        return cls(folder)
+        return cls(find_session(root, session_id))
 
     def _read_log(self) -> int:
         """Reads the events and returns the size of the log, without a torn last line.
 
         The torn line is cut off, or the next event would be appended to it.
         """
-        with open(self.folder / "events.jsonl", "rb") as file:
-            data = file.read()
-        # Bytes, because str.splitlines also splits at characters that JSON leaves as they are.
-        *lines, rest = data.split(b"\n")
-        if rest:
-            lines.append(rest)
-        size = 0
-        for number, line in enumerate(lines, 1):
-            try:
-                raw = json.loads(line)
-            except ValueError as error:
-                if number < len(lines):
-                    raise self._corrupt(number, str(error)) from error
-                os.ftruncate(self._log, size)
-                return size
-            if isinstance(raw, dict) and raw.get("schema_version", 1) > SCHEMA_VERSION:
-                raise self._corrupt(number, "it was written by a newer version")
-            try:
-                self._events.append(ONE_EVENT.validate_python(raw))
-            except ValidationError as error:
-                raise self._corrupt(number, str(error)) from error
-            size += len(line) + 1
-        if rest:  # complete, except for the end of its line
+        path = self.folder / "events.jsonl"
+        data = path.read_bytes()
+        events, size = parse_log(data, path)
+        self._events += events
+        if size < len(data):
+            os.ftruncate(self._log, size)
+        elif size > len(data):  # complete, except for the end of its line
             self._write(b"\n")
         return size
-
-    def _corrupt(self, line: int, why: str) -> SessionError:
-        return SessionError(f"line {line} of {self.folder}/events.jsonl cannot be read: {why}")
 
     def append(self, event: Event) -> None:
         line = to_line(event.model_dump(mode="json"))
@@ -196,6 +174,55 @@ class DiskStore(MemoryStore):
                 self.folder.rmdir()
         os.close(self._log)
         os.close(self._lock)
+
+
+def parse_log(data: bytes, path: Path) -> tuple[list[Event], int]:
+    """The events, and the size of their lines. The size leaves out a torn last line, and counts
+    the end of the last line even if it is missing."""
+
+    def corrupt(line: int, why: object) -> SessionError:
+        return SessionError(f"line {line} of {path} cannot be read: {why}")
+
+    # Bytes, because str.splitlines also splits at characters that JSON leaves as they are.
+    *lines, rest = data.split(b"\n")
+    if rest:
+        lines.append(rest)
+    events: list[Event] = []
+    size = 0
+    for number, line in enumerate(lines, 1):
+        try:
+            raw = json.loads(line)
+        except ValueError as error:
+            if number < len(lines):
+                raise corrupt(number, error) from error
+            break
+        if isinstance(raw, dict) and raw.get("schema_version", 1) > SCHEMA_VERSION:
+            raise corrupt(number, "it was written by a newer version")
+        try:
+            events.append(ONE_EVENT.validate_python(raw))
+        except ValidationError as error:
+            raise corrupt(number, error) from error
+        size += len(line) + 1
+    return events, size
+
+
+def read_session(folder: Path) -> tuple[SessionMeta, list[Event]]:
+    """Only reads, so it needs no lock: the session may be in use."""
+    try:
+        meta = SessionMeta.model_validate_json((folder / "meta.json").read_bytes())
+        data = (folder / "events.jsonl").read_bytes()
+    except (OSError, ValidationError) as error:
+        raise SessionError(f"session {folder.name} cannot be read: {error}") from error
+    return meta, parse_log(data, folder / "events.jsonl")[0]
+
+
+def find_session(root: Path, session_id: str) -> Path:
+    folder = root / session_id
+    if not SESSION_ID.fullmatch(session_id) or not (folder / "meta.json").is_file():
+        recent = sorted((p.parent.name for p in root.glob("*/meta.json")), reverse=True)[:5]
+        known = f"the latest are {', '.join(recent)}" if recent else "there are none yet"
+        raise SessionError(f"there is no session {session_id!r}; {known}")
+    return folder
 
 
 def to_line(value: Any) -> bytes:

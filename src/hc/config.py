@@ -14,6 +14,7 @@ from hc.core.types import Frozen
 from hc.policy.paths import PROJECT_CONFIG
 from hc.policy.permissions import Rule, Verdict
 from hc.providers.base import Reasoning
+from hc.telemetry.steps import Prices
 
 USER_CONFIG = Path("~/.config/hc/config.toml")
 
@@ -41,6 +42,9 @@ class Profile(Frozen):
     reasoning: Reasoning
     max_output_tokens: int
     max_steps: int = 40  # per turn
+    max_turn_s: float | None = None  # checked between steps
+    max_cost_usd: float | None = None  # per session
+    prices_per_mtok: Prices | None = None  # None for a model that costs nothing
     max_tool_output: int = 30_000  # characters of one tool result
     compaction_threshold: float = 0.8  # share of the window, with room for the output
     options: dict[str, Any] = {}

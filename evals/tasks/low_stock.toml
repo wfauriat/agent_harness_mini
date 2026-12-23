@@ -1,0 +1,40 @@
+# A new method, with a specification that has a few corners.
+repo = "../../examples/toy_repo"
+instruction = """
+Add a method `low(self, limit: int) -> list[str]` to the class `Stock` in shop/stock.py. It returns
+the SKUs whose level is below `limit`, lowest level first, and in alphabetical order where levels
+are equal. SKUs that were added once and are now at 0 are included. Change nothing else, and do not
+add tests."""
+changes = ["shop/stock.py"]
+check = "python -m pytest -q tests/test_stock.py::test_add_and_remove tests/test_held_out.py"
+
+[held_out]
+"tests/test_held_out.py" = '''
+from shop.stock import Stock
+
+
+def make(**levels):
+    stock = Stock()
+    for sku, quantity in levels.items():
+        stock.add(sku, quantity)
+    return stock
+
+
+def test_order():
+    assert make(pen=4, cup=2, book=4, ink=9).low(5) == ["cup", "book", "pen"]
+
+
+def test_limit_is_not_included():
+    assert make(pen=5, cup=4).low(5) == ["cup"]
+
+
+def test_empty_level():
+    stock = make(pen=2, cup=1)
+    stock.remove("pen", 2)
+    assert stock.low(1) == ["pen"]
+
+
+def test_nothing_is_low():
+    assert make(pen=5).low(5) == []
+    assert Stock().low(10) == []
+'''

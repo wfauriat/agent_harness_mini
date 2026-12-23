@@ -1,0 +1,33 @@
+# One change in three files, next to other things with the same name that must stay.
+repo = "../../examples/toy_repo"
+instruction = """
+Rename the field `quantity` of the class `OrderLine` to `count`, and update all code that uses the
+field. Other things that are called quantity, such as the parameters in shop/stock.py, keep their
+name. Do not change the tests."""
+changes = ["shop/models.py", "shop/pricing.py", "shop/report.py", "shop/cli.py"]
+check = "python -m pytest -q tests/test_report.py tests/test_held_out.py"
+
+[held_out]
+"tests/test_held_out.py" = '''
+import dataclasses
+import inspect
+
+from shop.models import Item, OrderLine
+from shop.pricing import line_total, order_total
+from shop.report import receipt
+from shop.stock import Stock
+
+
+def test_the_field_is_renamed():
+    assert [field.name for field in dataclasses.fields(OrderLine)] == ["item", "count"]
+
+
+def test_everything_uses_it():
+    line = OrderLine(item=Item("cup", "Cup", 200), count=3)
+    assert line_total(line) == order_total([line]) == 600
+    assert receipt([line]) == "3 x Cup: 6.00\nTotal: 6.00"
+
+
+def test_stock_is_as_it_was():
+    assert list(inspect.signature(Stock.add).parameters) == ["self", "sku", "quantity"]
+'''

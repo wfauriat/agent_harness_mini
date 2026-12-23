@@ -193,6 +193,20 @@ class OllamaProvider:
                 raise ProviderError(f"Ollama failed ({status}): {text}")
 
 
+async def chat_template(
+    model: str, host: str = DEFAULT_HOST, transport: httpx.AsyncBaseTransport | None = None
+) -> str:
+    """The Go template that turns a request into the text the model reads."""
+    async with httpx.AsyncClient(base_url=host, transport=transport) as client:
+        try:
+            response = await client.post("/api/show", json={"model": model})
+        except httpx.TransportError as error:
+            raise ProviderUnavailable(f"Cannot reach Ollama at {host}: {error!r}") from error
+    if response.is_error:
+        raise ProviderError(f"Ollama does not show {model}: {response.text}")
+    return response.json()["template"]
+
+
 # -- neutral to Ollama -----------------------------------------------------
 
 

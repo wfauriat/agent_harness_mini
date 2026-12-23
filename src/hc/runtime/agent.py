@@ -47,6 +47,7 @@ def new_session(root: Path, workspace: Path, profile: Profile) -> DiskStore:
         provider=profile.provider,
         model=profile.model,
         prompt_profile=load_prompt(profile.prompt_profile).id,
+        prices=profile.prices_per_mtok,
     )
     return DiskStore.create(root, meta)
 
@@ -156,12 +157,18 @@ def open_agent(
         ),
         store=store,
         sink=sink,
-        limits=Limits(max_steps=profile.max_steps, max_output_tokens=profile.max_output_tokens),
+        limits=Limits(
+            max_steps=profile.max_steps,
+            max_cost_usd=profile.max_cost_usd,
+            max_turn_s=profile.max_turn_s,
+            max_output_tokens=profile.max_output_tokens,
+        ),
         reasoning=profile.reasoning,
         options=profile.options,
         compact=Summariser(preamble, reasoning="off" if template else None),
         compaction_threshold=profile.compaction_threshold,
         preamble=preamble,
+        price=profile.prices_per_mtok.cost if profile.prices_per_mtok else lambda usage: 0.0,
     )
     changed = store.meta.prompt_profile != prompt.id
     return Agent(loop, ctx, engine, store, unanswered, changed, lambda mode: again(mode=mode))

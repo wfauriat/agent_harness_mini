@@ -1,0 +1,28 @@
+# Two bugs in two files, and no hint where they are.
+repo = "../../examples/toy_repo"
+instruction = "Some tests of this project fail. Fix the code so that all of them pass. Do not change the tests."
+changes = ["shop/pricing.py", "shop/stock.py"]
+check = "python -m pytest -q"
+
+[held_out]
+"tests/test_held_out.py" = '''
+import pytest
+
+from shop.models import Item, OrderLine
+from shop.pricing import line_total
+from shop.stock import OutOfStock, Stock
+
+
+@pytest.mark.parametrize(("quantity", "total"), [(9, 1800), (10, 1900), (11, 2090), (20, 3800)])
+def test_line_total(quantity, total):
+    assert line_total(OrderLine(Item("cup", "Cup", 200), quantity)) == total
+
+
+def test_stock():
+    stock = Stock()
+    stock.add("cup", 5)
+    with pytest.raises(OutOfStock):
+        stock.remove("cup", 6)
+    stock.remove("cup", 5)
+    assert stock.level("cup") == 0
+'''

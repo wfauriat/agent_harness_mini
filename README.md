@@ -7,6 +7,8 @@ Deviations and measurements are in `DECISIONS.md`.
     uv run hc chat --workspace DIR            # talk to the agent about a project
     uv run hc run --mode autonomous "task"    # one task, without questions
     uv run hc resume                          # go on with the latest session
+    uv run hc inspect                         # what the model saw and did in the latest session
+    uv run hc eval evals/tasks                # how well the agent does on a set of tasks
     uv run pytest                             # offline unit tests
     uv run hc probe ollama                    # measure the local Ollama server
 
@@ -100,6 +102,49 @@ file after the agent did, your version is saved first, and the output says where
 Strings that look like keys or tokens are replaced by `[redacted]` in all these files, except in the
 saved copies of your own files, which must stay exact.
 
+### Looking at a session
+
+    uv run hc inspect [session]              # default: the latest
+
+It prints every message in the order in which the model saw it, and then a table of the steps with their tokens, times,
+stop reasons and tools (✗ marks a call that failed). It only reads, so the session may be in use.
+
+| Option | Shows |
+| :-- | :-- |
+| `--thinking` | the reasoning in full |
+| `--wire` | the exact requests, with system prompt and tools, and the answers, as JSON |
+| `--template` | the template with which Ollama turns a request into the text that the model reads |
+
+## Evaluation
+
+    uv run hc eval evals/tasks --runs 3      # a folder of tasks, or one file
+
+Each run gets a fresh copy of the task's repository and works in `autonomous` mode in the sandbox. A run counts as solved
+if the check of the task succeeds, no guarded file (the tests) was changed, and no file changed that has nothing to do
+with the task. The check includes tests that the agent never sees. Your own rules and sandbox settings do not apply, so
+that results compare.
+
+The report gives the success rate with a 95% interval, the mean number of steps and the mean duration. For runs that
+failed, or in which the agent claimed something that the log does not support, it says why and how to inspect them.
+Three runs of a task say little: 3 out of 3 only means that the rate is probably above 44%. To compare two settings, make
+a profile for each and use the same tasks and number of runs.
+
+Everything is kept in `~/.local/share/hc/evals/<time>/`: `report.json`, the sessions, and the files as the agent left them
+(`work/`). Nothing is deleted automatically.
+
+A task is a TOML file:
+
+    repo = "../../examples/toy_repo"      # from the folder of this file
+    instruction = "What the user asks for."
+    changes = ["shop/pricing.py"]         # the files that may change
+    check = "python -m pytest -q"         # succeeds if the task is solved
+    guarded = ["tests/**"]                # this is the default
+
+    [held_out]                            # added for the check only
+    "tests/test_held_out.py" = '''
+    ...
+    '''
+
 ## Configuration
 
 `~/.config/hc/config.toml`:
@@ -107,6 +152,7 @@ saved copies of your own files, which must stay exact.
     [profiles.local]
     reasoning = "off"             # no thinking: much faster, less careful
     max_steps = 40                # per turn
+    max_turn_s = 900              # checked between steps; no limit by default
     compaction_threshold = 0.8    # share of the window, with room for the output
 
     [sandbox]

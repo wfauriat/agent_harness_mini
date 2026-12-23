@@ -1,0 +1,37 @@
+# The state must stay as it was when an operation fails.
+repo = "../../examples/toy_repo"
+instruction = """
+When `Stock.remove` raises OutOfStock, the stock level is changed all the same, although the
+docstring promises that nothing changes. Fix that. Do not change the tests."""
+changes = ["shop/stock.py"]
+check = "python -m pytest -q tests/test_stock.py tests/test_held_out.py"
+
+[held_out]
+"tests/test_held_out.py" = '''
+import pytest
+
+from shop.stock import OutOfStock, Stock
+
+
+def test_remove_everything():
+    stock = Stock()
+    stock.add("pen", 3)
+    stock.remove("pen", 3)
+    assert stock.level("pen") == 0
+
+
+def test_remove_what_was_never_there():
+    stock = Stock()
+    with pytest.raises(OutOfStock):
+        stock.remove("cup", 1)
+    assert stock.level("cup") == 0
+
+
+def test_removal_goes_on_after_a_failure():
+    stock = Stock()
+    stock.add("pen", 5)
+    with pytest.raises(OutOfStock):
+        stock.remove("pen", 6)
+    stock.remove("pen", 4)
+    assert stock.level("pen") == 1
+'''

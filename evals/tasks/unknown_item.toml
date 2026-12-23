@@ -1,0 +1,31 @@
+# New behaviour at the edge of the program, described in words only.
+repo = "../../examples/toy_repo"
+instruction = """
+`python -m shop.cli cup=1` crashes with a KeyError, because the catalogue has no cup. In that case
+the command should print exactly `unknown item: cup` to standard error, print nothing to standard
+output, and exit with status 2. Everything else should stay as it is. Do not add or change tests."""
+changes = ["shop/cli.py"]
+check = "python -m pytest -q tests/test_report.py tests/test_held_out.py"
+
+[held_out]
+"tests/test_held_out.py" = '''
+import subprocess
+import sys
+
+
+def shop(*args):
+    done = subprocess.run([sys.executable, "-m", "shop.cli", *args], capture_output=True, text=True)
+    return done.returncode, done.stdout, done.stderr
+
+
+def test_unknown_item():
+    assert shop("cup=1") == (2, "", "unknown item: cup\n")
+
+
+def test_unknown_item_after_a_known_one():
+    assert shop("pen=1", "mug=2") == (2, "", "unknown item: mug\n")
+
+
+def test_known_items():
+    assert shop("pen=2", "book") == (0, "2 x Pen: 3.00\n1 x Notebook: 4.99\nTotal: 7.99\n", "")
+'''
