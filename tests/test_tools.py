@@ -159,7 +159,9 @@ async def test_edit_needs_a_unique_match(bench):
     await bench.ok("read_file", path="a.py")
     assert "occurs 2 times" in await bench.error("edit_file", **arguments)
     missing = arguments | {"old_string": "     1\ta = 1"}
-    assert "without line numbers" in await bench.error("edit_file", **missing)
+    assert "contains the line numbers" in await bench.error("edit_file", **missing)
+    missing = arguments | {"old_string": "import os"}
+    assert "It must match exactly" in await bench.error("edit_file", **missing)
     assert "old_string" in await bench.error("edit_file", **arguments | {"old_string": ""})
     assert "the same" in await bench.error("edit_file", **arguments | {"new_string": "1"})
     assert bench.ctx.checkpoints.taken == []

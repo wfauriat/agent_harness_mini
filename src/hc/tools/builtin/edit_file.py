@@ -14,6 +14,7 @@ from hc.tools.base import (
     unified_diff,
 )
 from hc.tools.files import FileError, decode, load, save
+from hc.tools.mismatch import explain
 
 
 class EditFileArgs(Args):
@@ -72,17 +73,20 @@ class EditFile(Tool[EditFileArgs]):
             raise FileError(f"{args.path} was not edited: {problem}")
 
         old, new = args.old_string, args.new_string
-        if "\r\n" in text and "\n" not in text.replace("\r\n", ""):
+        crlf = "\r\n" in text and "\n" not in text.replace("\r\n", "")
+        if crlf:
             # read_file does not show carriage returns, so the model cannot know about them.
             old, new = (s.replace("\r\n", "\n").replace("\n", "\r\n") for s in (old, new))
         if old == new:
             raise FileError("old_string and new_string are the same")
         count = text.count(old)
         if count == 0:
-            raise FileError(
-                f"old_string was not found in {args.path}. It must match exactly, including "
-                "spaces, and without line numbers. Read the file again."
+            reason = explain(text.replace("\r\n", "\n") if crlf else text, args.old_string)
+            reason = reason or (
+                "It must match exactly, including spaces, and without line numbers. Read the file "
+                "again."
             )
+            raise FileError(f"old_string was not found in {args.path}. {reason}")
         if count > 1 and not args.replace_all:
             raise FileError(
                 f"old_string occurs {count} times in {args.path}. Include more of the lines "

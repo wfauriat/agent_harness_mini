@@ -506,3 +506,16 @@ failure. It now accepts an answer that mentions one. `report.json` still has the
 `.venv`. Every test run of the agent starts with it, also with the `read_only` setting that the README suggests.
 
 **Not measured yet:** thinking on against off (M6, live observations).
+
+## After M8: why an edit did not match (23 December 2026)
+
+- **`edit_file` now says how the text differs** (`tools/mismatch.py`, not in SPEC Section 3.1): wrong indentation or other
+  white space, a line left out, added or different, text that was escaped twice, or copied line numbers. It then quotes
+  the lines of the file to copy. If nothing in the file is similar, the message is the old one.
+- **An inexact match is never applied**, only explained, because it could change the wrong place.
+- **It also says what to check in `new_string`**: its indentation, and lines that `old_string` left out, which the retry
+  would otherwise delete.
+- **Checked on the baseline's recorded edits:** all 17 that were not found, 5 different ones, now get the right cause.
+- **The effect on the success rate is not measured.** The baseline above is from before this change, so the next evaluation
+  can be compared with it. At most 3 of its 8 failures had this cause, so with 3 runs of each task the difference may be
+  too small to see.
