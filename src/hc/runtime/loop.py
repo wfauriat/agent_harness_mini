@@ -45,6 +45,12 @@ EMPTY_ANSWER = (
     "Your last answer was empty: it had neither text nor a tool call. Go on with the task, or tell "
     "the user the result."
 )
+ONLY_REASONING = (
+    "Your last answer used up its whole output limit with reasoning, before it came to a tool call "
+    "or an answer. That reasoning is lost. Do not think it all through again: take the next step "
+    "now, with one tool call or a short answer."
+)
+MAX_LOST = 2  # the step after that many goes without reasoning
 MAX_RATE_LIMIT_WAITS = 5
 
 
@@ -137,6 +143,7 @@ class AgentLoop:
         started = time.monotonic()
         steps = resumes = 0
         overflowed = reminded = False
+        lost = 0  # steps in a row that were nothing but reasoning
         runaway = Runaway()
         output_cap = self.limits.max_output_tokens
         while True:
@@ -153,8 +160,12 @@ class AgentLoop:
                 return await self._context_full()
             room = self.budget.room(request)
             request = request.model_copy(update={"max_output_tokens": min(output_cap, room)})
+            if lost == MAX_LOST:
+                request = request.model_copy(update={"reasoning": "off"})
             response = await self._model_step(request)
             calls = response.message.tool_calls()
+            if calls or response.message.text().strip():
+                lost = 0
             match response.stop:
                 case StopReason.TOOL_USE | StopReason.END_TURN if calls:
                     await self._tool_round(calls, runaway, ctx)
@@ -178,9 +189,19 @@ class AgentLoop:
                         "Split large content into smaller steps.",
                     )
                     output_cap = max(output_cap, min(output_cap * 2, self.limits.hard_output_cap))
-                case StopReason.MAX_TOKENS:
+                case StopReason.MAX_TOKENS if response.message.text().strip():
                     await self.sink.note("The answer was cut off at the output limit.")
                     return TurnEnd.TRUNCATED
+                case StopReason.MAX_TOKENS:
+                    text = "The model used its whole output limit for reasoning."
+                    if lost == MAX_LOST:
+                        await self.sink.note(text)
+                        return TurnEnd.TRUNCATED
+                    lost += 1
+                    how = " without thinking" if lost == MAX_LOST else ""
+                    await self.sink.note(f"{text} It is asked to take the next step{how}.")
+                    note = text_message(Role.SYSTEM, ONLY_REASONING)
+                    self.store.append(SystemNote(message=note))
                 case StopReason.PAUSED if not calls and resumes < MAX_RESUMES:
                     resumes += 1  # the unchanged history is sent again
                 case StopReason.REFUSAL:

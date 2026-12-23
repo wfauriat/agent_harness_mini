@@ -7,6 +7,7 @@ from hypothesis import strategies as st
 from hc.context.manager import project
 from hc.core.errors import HarnessBug, ProviderError, ProviderRateLimited
 from hc.core.types import (
+    Compaction,
     Message,
     ModelStep,
     Role,
@@ -83,6 +84,46 @@ async def test_truncated_answer_is_reported():
     h = Harness([respond(TextPart(text="and then"), stop=StopReason.MAX_TOKENS)])
     assert await h.loop.run_turn("go", CTX) is TurnEnd.TRUNCATED
     assert "cut off" in h.sink.notes[0]
+
+
+def only_reasoning():
+    return respond(thought("Hm. " * 9), stop=StopReason.MAX_TOKENS)
+
+
+async def test_a_step_of_nothing_but_reasoning_is_repeated_with_a_note():
+    script = [only_reasoning(), tool_call("echo", text="a"), only_reasoning(), answer("Done.")]
+    h = Harness(script)
+    assert await h.loop.run_turn("go", CTX) is TurnEnd.ANSWERED
+    assert [r.reasoning for r in h.provider.requests] == ["high"] * 4  # never twice in a row
+    assert "Do not think it all through again" in h.provider.requests[1].messages[-1].text()
+    assert len(h.sink.notes) == 2 and h.sink.notes[0].endswith("take the next step.")
+    assert_append_only(h.provider.requests)
+
+
+async def test_after_two_such_steps_one_goes_without_reasoning():
+    cut = [only_reasoning(), only_reasoning()]
+    h = Harness([*cut, tool_call("echo", text="a"), answer("Done.")])
+    assert await h.loop.run_turn("go", CTX) is TurnEnd.ANSWERED
+    assert [r.reasoning for r in h.provider.requests] == ["high", "high", "off", "high"]
+    assert h.sink.notes[1].endswith("without thinking.")
+
+
+async def test_reasoning_that_does_not_stop_ends_the_turn():
+    h = Harness([only_reasoning() for _ in range(9)])
+    assert await h.loop.run_turn("go", CTX) is TurnEnd.TRUNCATED
+    assert len(h.provider.requests) == 3
+    assert h.sink.notes[-1] == "The model used its whole output limit for reasoning."
+
+
+async def test_an_overflow_does_not_bring_the_reasoning_back():
+    async def compact(request, events, ask, budget):
+        message = text_message(Role.USER, "summary")
+        return Compaction(summary=message, replaced_until=events[-1].id)
+
+    cut = [only_reasoning(), only_reasoning()]
+    h = Harness([*cut, respond(stop=StopReason.CONTEXT_OVERFLOW), answer("Done.")], compact=compact)
+    assert await h.loop.run_turn("go", CTX) is TurnEnd.ANSWERED
+    assert [r.reasoning for r in h.provider.requests] == ["high", "high", "off", "off"]
 
 
 async def test_pauses_resume_up_to_a_cap():

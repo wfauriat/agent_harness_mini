@@ -519,3 +519,24 @@ failure. It now accepts an answer that mentions one. `report.json` still has the
 - **The effect on the success rate is not measured.** The baseline above is from before this change, so the next evaluation
   can be compared with it. At most 3 of its 8 failures had this cause, so with 3 runs of each task the difference may be
   too small to see.
+
+## After M8: when the model does nothing but reason (23 December 2026)
+
+- **A step that spends its whole output limit on reasoning no longer ends the turn.** The model gets a note that this
+  reasoning is lost and that it should take the next step now. If the same happens again at once, the step after that goes
+  without reasoning; if even that gives nothing, the turn ends as `truncated`. SPEC Section 4.6 asks only for a report to
+  the user, who still gets one each time. An answer that was cut off in the middle of its text ends the turn as before.
+- **Measured on the three truncated steps of the baseline**, sent again with the note and other seeds:
+
+  | Retry | Came to a tool call | Time |
+  | :-- | --: | --: |
+  | with thinking | 5 of 5 | 6 to 61 s |
+  | without thinking | 8 of 9 | 1 to 6 s |
+
+  The ninth only announced what it would do, which would have ended the turn. Thinking also seemed to help in M6. So it
+  stays on for the first retry, and going without it is the fallback. These are few runs, and they show only that the
+  model goes on, not that it solves the task.
+- **The output limit is not raised for the retry.** The reasoning that was cut off went round in circles, and more room
+  would mostly cost time: 4,096 tokens take about 100 s.
+- **For M10:** on Claude, `off` becomes `low` (SPEC Section 4.2). Check whether changing the effort for one step loses the
+  prompt cache.
